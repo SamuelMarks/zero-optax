@@ -1,13 +1,29 @@
-"""Generate the `tests/optax_api_snapshot.json` file from the installed `optax` package."""
+"""Generate the `tests/optax_api_snapshot.json` file from reference `optax` or `zero_optax`."""
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 from pathlib import Path
 from types import ModuleType
 
-import optax
+import zero_optax
+
+
+def resolve_snapshot_source_module(module_name: str = "optax") -> ModuleType:
+    """Resolve the source module for API snapshot extraction (`optax` if installed, else `zero_optax`).
+
+    Args:
+        module_name: Target package name to import (defaults to `'optax'`).
+
+    Returns:
+        Imported `ModuleType` used to build the API snapshot.
+    """
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return zero_optax
 
 
 def get_public_api(
@@ -61,11 +77,13 @@ def get_public_api(
 
 def generate_snapshot(
     output_path: Path | None = None,
+    source_module: ModuleType | None = None,
 ) -> dict[str, dict[str, list[dict[str, str | int | float | bool | None]]]]:
-    """Build the API snapshot dictionary for `optax`, `optax.losses`, and `optax.schedules`.
+    """Build the API snapshot dictionary for `root`, `losses`, `schedules`, `optimizers`, and `combine`.
 
     Args:
         output_path: Optional path to write JSON snapshot (defaults to `tests/optax_api_snapshot.json`).
+        source_module: Optional module override (defaults to `resolve_snapshot_source_module()`).
 
     Returns:
         Complete snapshot dictionary.
@@ -73,12 +91,15 @@ def generate_snapshot(
     target_path = (
         Path("tests/optax_api_snapshot.json") if output_path is None else output_path
     )
+    root_mod = (
+        resolve_snapshot_source_module() if source_module is None else source_module
+    )
     api: dict[str, dict[str, list[dict[str, str | int | float | bool | None]]]] = {
-        "root": get_public_api(optax)
+        "root": get_public_api(root_mod)
     }
-    optax_vars = dict(inspect.getmembers(optax))
+    root_vars = dict(inspect.getmembers(root_mod))
     for sub in ("losses", "schedules", "optimizers", "combine"):
-        sub_mod = optax_vars.get(sub)
+        sub_mod = root_vars.get(sub)
         if isinstance(sub_mod, ModuleType):
             api[sub] = get_public_api(sub_mod)
 

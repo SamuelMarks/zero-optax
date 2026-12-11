@@ -5,6 +5,7 @@ from __future__ import annotations
 from zero_optax._tree import (
     arange,
     asarray,
+    concrete_shape,
     expand_dims,
     maximum,
     reduce_sum,
@@ -68,7 +69,7 @@ def _simplex_support_mask_2d(scores_2d: Tensor) -> Tensor:
         2D boolean Tensor of shape `(num_examples, num_classes)` with `1.0` for active
         support classes (`s_c > tau`) and `0.0` otherwise.
     """
-    num_examples, num_classes = scores_2d.shape
+    num_examples, num_classes = concrete_shape(scores_2d)
     mask_rows: list[list[float]] = []
     for i in range(num_examples):
         row = [float(scores_2d[i, c].item()) for c in range(num_classes)]
@@ -100,8 +101,9 @@ def multiclass_sparsemax_loss(
     """
     s_arr = asarray(scores)
     l_arr = asarray(labels)
-    lead_shape = s_arr.shape[:-1]
-    num_classes = s_arr.shape[-1]
+    s_shape = concrete_shape(s_arr)
+    lead_shape = s_shape[:-1]
+    num_classes = s_shape[-1]
 
     num_examples = 1
     for dim in lead_shape:

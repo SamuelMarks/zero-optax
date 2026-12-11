@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from zero_optax._algebra.errors import (
+    MissingParamsDomainFault,
+    OptStateTypeDomainFault,
+    raise_optax_domain_error,
+)
 from zero_optax._tree import asarray
 from zero_optax._types import (
     DTypeLike,
@@ -111,9 +116,20 @@ def adamw(
             ValueError: If `params` is None.
         """
         if params is None and (callable(weight_decay) or weight_decay != 0.0):
-            raise ValueError("`params` must be provided to `adamw` update.")
+            raise_optax_domain_error(
+                MissingParamsDomainFault(
+                    transform_name="adamw",
+                    detail="`params` must be provided to `adamw` update.",
+                )
+            )
         if not isinstance(state, AdamwState):
-            raise TypeError(f"Expected AdamwState in adamw, got {type(state)!r}.")
+            raise_optax_domain_error(
+                OptStateTypeDomainFault(
+                    expected_state="AdamwState",
+                    actual_type=repr(type(state)),
+                    transform_name="adamw",
+                )
+            )
 
         count = state.scale_state.count
         adam_updates, next_adam = adam_tx.update(updates, state.adam_state, params)
@@ -132,7 +148,46 @@ def adamw(
     return GradientTransformation(init_fn, update_fn)
 
 
+def nadamw(
+    learning_rate: ScalarOrSchedule,
+    b1: float = 0.9,
+    b2: float = 0.999,
+    eps: float = 1e-8,
+    eps_root: float = 0.0,
+    mu_dtype: DTypeLike = None,
+    weight_decay: ScalarOrSchedule = 1e-4,
+    mask: MaskOrFn = None,
+) -> GradientTransformation[AdamwState]:
+    """Create the NAdamW optimizer (AdamW with Nesterov momentum).
+
+    Args:
+        learning_rate: Global scaling factor or schedule callable.
+        b1: Exponential decay rate for the first moment estimate.
+        b2: Exponential decay rate for the second moment estimate.
+        eps: Small constant added outside the square root in the denominator.
+        eps_root: Small constant added inside the square root in the denominator.
+        mu_dtype: Optional data type for storing the first moment accumulator.
+        weight_decay: Strength of decoupled weight decay regularization.
+        mask: Optional boolean mask PyTree or callable `(Params) -> MaskTree` for weight decay.
+
+    Returns:
+        A `GradientTransformation` implementing NAdamW.
+    """
+    return adamw(
+        learning_rate=learning_rate,
+        b1=b1,
+        b2=b2,
+        eps=eps,
+        eps_root=eps_root,
+        mu_dtype=mu_dtype,
+        weight_decay=weight_decay,
+        mask=mask,
+        nesterov=True,
+    )
+
+
 __all__ = [
     "AdamwState",
     "adamw",
+    "nadamw",
 ]

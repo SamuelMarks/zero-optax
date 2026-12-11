@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from zero_optax._tree import asarray, reduce_sum, reshape, stack
+from zero_optax._tree import asarray, concrete_shape, reduce_sum, reshape, stack
 from zero_optax._types import ArrayLike, Tensor
 
 
@@ -94,9 +94,10 @@ def make_fenchel_young_loss(
         raw_max = max_fun(s_arr, *args, **kwargs)
         max_val = asarray(raw_max)
         inner_prod = reduce_sum(t_arr * s_arr, axis=-1)
-        if max_val.shape != inner_prod.shape and s_arr.ndim > 1:
-            lead_shape = s_arr.shape[:-1]
-            num_classes = s_arr.shape[-1]
+        if concrete_shape(max_val) != concrete_shape(inner_prod) and s_arr.ndim > 1:
+            s_shape = concrete_shape(s_arr)
+            lead_shape = s_shape[:-1]
+            num_classes = s_shape[-1]
             num_examples = 1
             for dim in lead_shape:
                 num_examples *= dim

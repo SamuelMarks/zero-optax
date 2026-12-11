@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from zero_optax._tree import asarray
+from zero_optax._algebra.errors import ShapeRankDomainFault, raise_optax_domain_error
+from zero_optax._tree import asarray, concrete_shape
 from zero_optax._types import ArrayLike, Tensor
 
 
@@ -86,9 +87,16 @@ def base_hungarian_algorithm(cost_matrix: ArrayLike) -> tuple[Tensor, Tensor]:
         ValueError: If `cost_matrix` is not 2-dimensional.
     """
     c_t = asarray(cost_matrix)
+    c_shape = concrete_shape(c_t)
     if c_t.ndim != 2:
-        raise ValueError(f"cost_matrix must be 2D, got shape {c_t.shape}.")
-    n, m = c_t.shape
+        raise_optax_domain_error(
+            ShapeRankDomainFault(
+                actual_shape=c_shape,
+                expected_pattern="(n, m)",
+                operation=f"cost_matrix must be 2D, got shape {c_shape}.",
+            )
+        )
+    n, m = c_shape
     if n == 0 or m == 0:
         return asarray([], dtype="int32"), asarray([], dtype="int32")
 

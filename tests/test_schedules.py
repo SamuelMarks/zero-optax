@@ -403,31 +403,35 @@ def test_utils_error_branches() -> None:
 
 
 def test_grain_schedule_helpers() -> None:
-    """Test `steps_per_epoch_from_grain` and `grain_warmup_cosine_decay_schedule` with `zero_grain` datasets."""
-    import zero_grain
-
+    """Test `steps_per_epoch_from_grain` and `grain_warmup_cosine_decay_schedule` with structural dataset doubles."""
+    from tests._protocol_doubles import (
+        MockBatchOperation,
+        MockDataLoader,
+        MockEmptySampler,
+        MockSequentialSampler,
+    )
     from zero_optax.schedules import (
         grain_warmup_cosine_decay_schedule,
         steps_per_epoch_from_grain,
     )
 
-    seq_sampler = zero_grain.SequentialSampler(num_records=20)
+    seq_sampler = MockSequentialSampler(num_records=20)
     assert steps_per_epoch_from_grain(seq_sampler, batch_size=4) == 5
     assert steps_per_epoch_from_grain([0, 1, 2, 3, 4, 5], batch_size=2) == 3
 
-    loader_with_batch = zero_grain.DataLoader(
+    loader_with_batch = MockDataLoader(
         data_source=list(range(20)),
         sampler=seq_sampler,
         operations=[
-            zero_grain.MapOperation(map_function=lambda x: x),
-            zero_grain.BatchOperation(batch_size=5),
+            lambda x: x,
+            MockBatchOperation(batch_size=5),
         ],
     )
     assert steps_per_epoch_from_grain(loader_with_batch) == 4
 
-    loader_empty_sampler = zero_grain.DataLoader(
+    loader_empty_sampler = MockDataLoader(
         data_source=list(range(12)),
-        sampler=zero_grain.Sampler(),
+        sampler=MockEmptySampler(),
         operations=[],
     )
     assert steps_per_epoch_from_grain(loader_empty_sampler, batch_size=3) == 4

@@ -8,6 +8,7 @@ from zero_optax._tree import (
     abs_tensor,
     arange,
     asarray,
+    concrete_shape,
     exp,
     expand_dims,
     log,
@@ -104,8 +105,9 @@ def _safe_softmax_cross_entropy(
     """
     l_arr = asarray(logits)
     t_arr = asarray(labels)
-    if 0 in l_arr.shape:
-        return zeros(_reduced_empty_shape(l_arr.shape, axis))
+    l_shape = concrete_shape(l_arr)
+    if 0 in l_shape:
+        return zeros(_reduced_empty_shape(l_shape, axis))
 
     if where is not None:
         t_arr = where_select(asarray(where), t_arr, 0.0)
@@ -170,8 +172,8 @@ def softmax_cross_entropy_with_integer_labels(
     """
     l_arr = asarray(logits)
     t_arr = asarray(labels)
-    if 0 in l_arr.shape:
-        return zeros(t_arr.shape)
+    if 0 in concrete_shape(l_arr):
+        return zeros(concrete_shape(t_arr))
     zero_chex.assert_type([t_arr], int)
 
     log_probs = log_softmax(l_arr, axis=axis, where_mask=where)
@@ -244,7 +246,7 @@ def multiclass_hinge_loss(
     t = asarray(labels)
     zero_chex.assert_rank([p, t], [p.ndim, p.ndim - 1])
     correct_p = squeeze(take_along_axis(p, expand_dims(t, -1), axis=-1), axis=-1)
-    one_hot = expand_dims(t, -1) == arange(p.shape[-1])
+    one_hot = expand_dims(t, -1) == arange(concrete_shape(p)[-1])
     margin_scores = p + where_select(one_hot, 0.0, 1.0)
     return reduce_max(margin_scores, axis=-1) - correct_p
 
@@ -291,8 +293,9 @@ def poly_loss_cross_entropy(
     """
     l_arr = asarray(logits)
     t_arr = asarray(labels)
-    if 0 in l_arr.shape:
-        return zeros(_reduced_empty_shape(l_arr.shape, axis))
+    l_shape = concrete_shape(l_arr)
+    if 0 in l_shape:
+        return zeros(_reduced_empty_shape(l_shape, axis))
 
     ce = _safe_softmax_cross_entropy(l_arr, t_arr, axis=axis, where=where)
     if where is not None:
@@ -433,7 +436,7 @@ def smooth_labels(
         safe_cats = where_select(num_cats > 0.0, num_cats, 1.0)
         smoothed = (1.0 - alpha) * t_arr + (alpha / safe_cats)
         return where_select(w_arr, smoothed, 0.0)
-    num_categories = _axis_num_categories(t_arr.shape, axis)
+    num_categories = _axis_num_categories(concrete_shape(t_arr), axis)
     return (1.0 - alpha) * t_arr + (alpha / num_categories)
 
 

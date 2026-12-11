@@ -5,10 +5,15 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 
+from zero_optax._algebra.errors import (
+    HyperparameterDomainFault,
+    raise_optax_domain_error,
+)
 from zero_optax._tree import (
     _coerce_pytree_child,
     abs_tensor,
     asarray,
+    concrete_shape,
     expand_dims,
     full_like,
     maximum,
@@ -94,7 +99,7 @@ def _flatten_tensor_floats(t: Tensor) -> list[float]:
         Flat list of floats.
     """
     prod = 1
-    for dim in t.shape:
+    for dim in concrete_shape(t):
         prod *= dim
     flat = reshape(t, (prod,)) if prod > 0 else t
     return [float(flat[i].item()) for i in range(prod)]
@@ -513,8 +518,12 @@ def tree_dtype(
     if callable(mixed_dtype_handler):
         return mixed_dtype_handler(unique_dtypes)
     if mixed_dtype_handler is None:
-        raise ValueError(
-            f"Multiple dtypes found in tree: {unique_dtypes}. Specify mixed_dtype_handler."
+        raise_optax_domain_error(
+            HyperparameterDomainFault(
+                param_name="mixed_dtype_handler",
+                actual_repr="None",
+                constraint=f"Multiple dtypes found in tree: {unique_dtypes}. Specify mixed_dtype_handler.",
+            )
         )
     if mixed_dtype_handler in ("highest", "promote"):
         return max(
@@ -526,7 +535,13 @@ def tree_dtype(
             unique_dtypes,
             key=lambda d: _DTYPE_PROMOTION_ORDER.get(d.value, 11),
         )
-    raise ValueError(f"Unsupported mixed_dtype_handler: {mixed_dtype_handler!r}.")
+    raise_optax_domain_error(
+        HyperparameterDomainFault(
+            param_name="mixed_dtype_handler",
+            actual_repr=repr(mixed_dtype_handler),
+            constraint=f"Unsupported mixed_dtype_handler: {mixed_dtype_handler!r}.",
+        )
+    )
 
 
 def tree_batch_shape(
@@ -637,7 +652,7 @@ def tree_size(tree: PyTree) -> int:
         if leaf is not None:
             t = asarray(leaf)
             prod = 1
-            for dim in t.shape:
+            for dim in concrete_shape(t):
                 prod *= dim
             total += prod
     return total
@@ -731,7 +746,13 @@ def tree_norm(
     if ord == float("inf") or ord == "inf":
         ninf = tree_linf_norm(tree)
         return ninf * ninf if squared else ninf
-    raise ValueError(f"Unsupported norm ord={ord!r}.")
+    raise_optax_domain_error(
+        HyperparameterDomainFault(
+            param_name="ord",
+            actual_repr=repr(ord),
+            constraint=f"Unsupported norm ord={ord!r}.",
+        )
+    )
 
 
 def _structure_signature(tree: PyTree) -> tuple[str, ...]:

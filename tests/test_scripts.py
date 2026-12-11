@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
+from ml_ecosystem_snapshots.errors import SnapshotEnvelopeFault
+from ml_switcheroo_ir import Invalid, NonEmpty
+
+import zero_optax
 from scripts import (
     check_api_compliance,
     check_compliance,
     check_deps,
+    check_function_coverage,
     generate_api_snapshot,
     lint_typing_and_docs,
     update_badges,
@@ -48,6 +55,7 @@ def test_check_deps_script(tmp_path: Path) -> None:
     assert check_deps._get_stdlib_modules({"sys", "os"}) == {"sys", "os"}
     assert "sys" in check_deps._get_stdlib_modules()
     assert check_deps.get_base_module("zero_optax.losses.dice") == "zero_optax"
+    assert check_deps.main() == 0
     assert check_deps.main(src_dir=Path("src")) == 0
     assert check_deps.check_directory(tmp_path / "nonexistent") == []
 
@@ -78,12 +86,22 @@ def test_check_api_compliance_and_generate_snapshot(tmp_path: Path) -> None:
         tmp_path: Pytest temporary directory fixture.
     """
     assert check_api_compliance.main() == 0
+    assert (
+        check_api_compliance.resolve_reference_optax("nonexistent_optax_pkg_xyz")
+        is zero_optax
+    )
 
     empty_mod = ModuleType("empty_mod")
     _, impl, pct, _ = check_api_compliance.compute_api_compliance(empty_mod, empty_mod)
     assert impl == 0
     assert pct == 100.0
 
+    assert (
+        generate_api_snapshot.resolve_snapshot_source_module(
+            "nonexistent_optax_pkg_xyz"
+        )
+        is zero_optax
+    )
     snap_out = tmp_path / "snap.json"
     snap = generate_api_snapshot.generate_snapshot(output_path=snap_out)
     assert "root" in snap
@@ -188,7 +206,67 @@ def test_check_compliance_script(tmp_path: Path) -> None:
     resolved_fallback = check_compliance._resolve_default_snapshot_path(
         cache_path=tmp_path / "missing_cache_snap.json"
     )
-    assert resolved_fallback.name == "optax_v0.2.8.json"
+    assert resolved_fallback.name == "optax_v0.2.9.json"
+    existing_cache = tmp_path / "cached_snap.json"
+    existing_cache.write_text("{}", encoding="utf-8")
+    assert (
+        check_compliance._resolve_default_snapshot_path(cache_path=existing_cache)
+        == existing_cache
+    )
+    assert (
+        check_compliance._resolve_default_snapshot_path(
+            snapshot_name="missing_optax_v999.json"
+        ).name
+        == "missing_optax_v999.json"
+    )
+
+    sample_sig = list(inspect.signature(zero_optax.sgd).parameters.values())
+    assert (
+        len(check_compliance._check_endpoint_params("optax.sgd", sample_sig, [])) == 1
+    )
+    bad_specs = [
+        ("bad_lr", "KEYWORD_ONLY"),
+        *[(p.name, p.kind.name) for p in sample_sig[1:]],
+    ]
+    assert (
+        len(check_compliance._check_endpoint_params("optax.sgd", sample_sig, bad_specs))
+        == 2
+    )
+
+    assert check_compliance._hydrate_proven_snapshot(tmp_path / "no_file.json") is None
+    hyd_err = SnapshotEnvelopeFault(reason="synthetic hydration failure")
+    with patch.object(
+        check_compliance,
+        "upgrade_to_hydrated",
+        return_value=Invalid(NonEmpty(head=hyd_err)),
+    ):
+        assert check_compliance._hydrate_proven_snapshot(resolved_fallback) is None
+
+    with patch.object(check_compliance, "_load_target_submodules", return_value={}):
+        assert len(check_compliance.verify_canonical_optax_ops()) > 0
+
+    proven_payload = json.loads(resolved_fallback.read_text(encoding="utf-8"))
+    assert isinstance(proven_payload, dict)
+    cats_dict = proven_payload["categories"]
+    assert isinstance(cats_dict, dict)
+    first_cat_key = next(iter(cats_dict.keys()))
+    first_cat_list = cats_dict[first_cat_key]
+    assert isinstance(first_cat_list, list) and len(first_cat_list) > 0
+    template_entry = dict(first_cat_list[0])
+    bad_sub_entry = dict(template_entry)
+    bad_sub_entry["api_path"] = "optax.missing_submod.fn"
+    bad_sub_entry["aliases"] = []
+    bad_fn_entry = dict(template_entry)
+    bad_fn_entry["api_path"] = "optax.missing_endpoint_xyz"
+    bad_fn_entry["aliases"] = []
+    first_cat_list.extend([bad_sub_entry, bad_fn_entry])
+    mutated_proven_path = tmp_path / "mutated_optax_v0.2.9.json"
+    mutated_proven_path.write_text(json.dumps(proven_payload), encoding="utf-8")
+    proven_errs = check_compliance.verify_snapshot_v029(
+        snapshot_path=mutated_proven_path
+    )
+    assert any("Missing submodule" in e for e in proven_errs)
+    assert any("Missing or non-callable endpoint" in e for e in proven_errs)
     skipped_snap = tmp_path / "skipped_snap.json"
     skipped_snap.write_text(
         json.dumps(
@@ -402,6 +480,8 @@ def test_lint_typing_and_docs_script(tmp_path: Path) -> None:
     src_sub.mkdir()
     bad_file = src_sub / "bad.py"
     type_ignore_comment = "# " + "type: ignore"
+    no_cover_comment = "# " + "pragma: no cover"
+    noqa_comment = "# " + "noqa"
     bad_file.write_text(
         NL.join(
             [
@@ -409,14 +489,14 @@ def test_lint_typing_and_docs_script(tmp_path: Path) -> None:
                 "class UndocClass:",
                 "    pass",
                 "def undoc_fn(a, *args, **kwargs):",
-                f"    return getattr(a, 'x'), a.__dict__  {type_ignore_comment}",
-                "def missing_arg_doc(x: int, y: object) -> int:",
+                f"    return getattr(a, 'x'), a.__dict__, a.__orbax_state_type__  {type_ignore_comment}",
+                f"def missing_arg_doc(x: int, y: object) -> int:  {noqa_comment}",
                 '    """Summary only.',
                 "",
                 "    Args:",
                 "        x: Documented.",
                 '    """',
-                "    return x",
+                f"    return x  {no_cover_comment}",
                 '__all__ = ["z", "a"]',
                 "",
             ]
@@ -443,3 +523,106 @@ def test_lint_typing_and_docs_script(tmp_path: Path) -> None:
 
     assert check_docs.main(["src/zero_optax"]) == 0
     assert check_no_any.main(["src/zero_optax"]) == 0
+
+
+def test_lint_typing_entrypoint() -> None:
+    """Verify ``scripts/lint_typing.py`` delegates to ``lint_typing_and_docs.main``."""
+    import scripts.lint_typing as lt
+
+    assert lt.main(["scripts/lint_typing.py"]) == 0
+
+
+def test_check_function_coverage_script(tmp_path: Path) -> None:
+    """Test `scripts/check_function_coverage.py` across valid, stub, missing, and uncovered functions.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    missing_cov = tmp_path / "missing_cov.json"
+    assert check_function_coverage.main([str(missing_cov), str(tmp_path)]) == 1
+
+    pkg_dir = tmp_path / "pkg"
+    pkg_dir.mkdir()
+    mod_a = pkg_dir / "mod_a.py"
+    mod_a.write_text(
+        NL.join(
+            [
+                '"""Sample module."""',
+                "from typing import Protocol, overload",
+                "",
+                "@overload",
+                "def ov(x: int) -> int:",
+                "    return x",
+                "",
+                "@overload",
+                "def ov(x: str) -> str: ...",
+                "",
+                "def ov(x: int | str) -> int | str:",
+                '    """Execute overloaded function.',
+                "",
+                "    Args:",
+                "        x: Input value.",
+                '    """',
+                "    def _inner() -> int:",
+                '        """Inner helper."""',
+                "        return 1",
+                "    class _Local:",
+                '        """Local class."""',
+                "        @staticmethod",
+                "        def method() -> int:",
+                '            """Local method."""',
+                "            return 2",
+                "    _ = (_inner(), _Local().method())",
+                "    return x",
+                "",
+                "class Proto(Protocol):",
+                '    """Protocol stub."""',
+                "    def stub(self) -> int:",
+                '        """Docstring plus ellipsis."""',
+                "        ...",
+                "",
+                "def uncovered_fn() -> int:",
+                '    """Uncovered function."""',
+                "    return 99",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    mod_missing = pkg_dir / "unreported.py"
+    mod_missing.write_text(
+        NL.join(['"""Unreported."""', "def f() -> int:", "    return 1", ""]),
+        encoding="utf-8",
+    )
+
+    partial_cov = tmp_path / "partial_cov.json"
+    partial_cov.write_text(
+        json.dumps(
+            {
+                "files": {
+                    mod_a.as_posix(): {
+                        "executed_lines": list(range(1, 30)),
+                        "excluded_lines": [],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_function_coverage.main([str(partial_cov), str(pkg_dir)]) == 1
+
+    full_cov = tmp_path / "full_cov.json"
+    full_cov.write_text(
+        json.dumps(
+            {
+                "files": {
+                    mod_a.as_posix(): {
+                        "executed_lines": list(range(1, 45)),
+                        "excluded_lines": [],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_function_coverage.main([str(full_cov), str(mod_a)]) == 0

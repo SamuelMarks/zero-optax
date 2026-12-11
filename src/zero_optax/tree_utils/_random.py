@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import Union
-
-from zero_flax.nnx.rnglib import Rngs, RngStream
+from typing import TypeAlias, Union
 
 from zero_optax._tree import (
     _coerce_pytree_child,
     _rebuild_mapping,
     _rebuild_sequence,
     asarray,
+    concrete_shape,
     reshape,
     tree_leaves,
     tree_map,
@@ -22,37 +21,39 @@ from zero_optax._types import (
     CustomMappingPyTreeProtocol,
     DTypeLike,
     MappableDataclassProtocol,
+    NamedRngsProtocol,
     PyTree,
+    RngStreamProtocol,
     Tensor,
     TensorLeaf,
 )
 from zero_optax.tree_utils._tree_math import _flatten_tensor_floats
 
-RngKeyLike = Union[ArrayLike, Rngs, RngStream, int]
-SamplerFn = Callable[[Tensor, tuple[int, ...], DTypeLike], ArrayLike]
+RngKeyLike: TypeAlias = Union[ArrayLike, NamedRngsProtocol, RngStreamProtocol, int]
+SamplerFn: TypeAlias = Callable[[Tensor, tuple[int, ...], DTypeLike], ArrayLike]
 
 
 def _extract_seed_int(rng_key: RngKeyLike) -> int:
-    """Extract an integer seed from a `zero_jax.random.PRNGKey`, `zero_flax.nnx.Rngs`, or integer.
+    """Extract an integer seed from a PRNG key array, structural `NamedRngsProtocol`/`RngStreamProtocol`, or integer.
 
     Args:
-        rng_key: PRNG key array, `zero_flax.nnx.Rngs`, `RngStream`, or integer seed.
+        rng_key: PRNG key array, `NamedRngsProtocol`, `RngStreamProtocol`, or integer seed.
 
     Returns:
         Deterministic non-negative 32-bit integer seed.
     """
     if isinstance(rng_key, int):
-        return rng_key & 0xFFFFFFFF
-    if isinstance(rng_key, Rngs):
+        return rng_key & 0x7FFFFFFF
+    if isinstance(rng_key, NamedRngsProtocol):
         t = asarray(rng_key("params"))
-    elif isinstance(rng_key, RngStream):
+    elif isinstance(rng_key, RngStreamProtocol):
         t = asarray(rng_key())
     else:
         t = asarray(rng_key)
     vals = _flatten_tensor_floats(t)
     acc = 0
     for idx, v in enumerate(vals):
-        acc = (acc ^ (int(v) * (2654435761 + idx))) & 0xFFFFFFFF
+        acc = (acc ^ (int(v) * (2654435761 + idx))) & 0x7FFFFFFF
     return acc
 
 
@@ -131,8 +132,8 @@ def _unflatten_like(
     if isinstance(template, MappableDataclassProtocol):
         dc_updates: dict[str, PyTree] = {}
         for fname, fval in zip(
-            template.__chex_mappable_fields__(),
-            template.__chex_field_values__(),
+            template.chex_mappable_fields(),
+            template.chex_field_values(),
         ):
             dc_updates[fname], idx = _unflatten_like(
                 _coerce_pytree_child(fval), leaves, idx
@@ -209,7 +210,10 @@ def tree_random_like(
         leaf_t = asarray(leaf)
         key_t = asarray(key)
         target_dtype: DTypeLike = dtype if dtype is not None else leaf_t.dtype
-        return asarray(sampler(key_t, leaf_t.shape, target_dtype), dtype=target_dtype)
+        return asarray(
+            sampler(key_t, concrete_shape(leaf_t), target_dtype),
+            dtype=target_dtype,
+        )
 
     return tree_map(_sample_leaf, target_tree, keys_tree)
 

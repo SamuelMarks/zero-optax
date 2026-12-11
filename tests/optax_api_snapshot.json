@@ -1317,6 +1317,18 @@
         "name": "eps_root"
       },
       {
+        "default": null,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight_decay"
+      },
+      {
+        "default": null,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight_decay_mask"
+      },
+      {
         "default": false,
         "has_default": true,
         "kind": "KEYWORD_ONLY",
@@ -2700,6 +2712,120 @@
         "name": "mask_compatible_extra_args"
       }
     ],
+    "nadagrad": [
+      {
+        "default": null,
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "learning_rate"
+      },
+      {
+        "default": 0.1,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "initial_accumulator_value"
+      },
+      {
+        "default": 1e-07,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "eps"
+      },
+      {
+        "default": 0.9,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "momentum"
+      }
+    ],
+    "nadam": [
+      {
+        "default": null,
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "learning_rate"
+      },
+      {
+        "default": 0.9,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "b1"
+      },
+      {
+        "default": 0.999,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "b2"
+      },
+      {
+        "default": 1e-08,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "eps"
+      },
+      {
+        "default": 0.0,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "eps_root"
+      },
+      {
+        "default": null,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "mu_dtype"
+      }
+    ],
+    "nadamw": [
+      {
+        "default": null,
+        "has_default": false,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "learning_rate"
+      },
+      {
+        "default": 0.9,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "b1"
+      },
+      {
+        "default": 0.999,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "b2"
+      },
+      {
+        "default": 1e-08,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "eps"
+      },
+      {
+        "default": 0.0,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "eps_root"
+      },
+      {
+        "default": null,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "mu_dtype"
+      },
+      {
+        "default": 0.0001,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "weight_decay"
+      },
+      {
+        "default": null,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "mask"
+      }
+    ],
     "noisy_sgd": [
       {
         "default": null,
@@ -4008,6 +4134,12 @@
         "has_default": true,
         "kind": "POSITIONAL_OR_KEYWORD",
         "name": "momentum"
+      },
+      {
+        "default": 1e-08,
+        "has_default": true,
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "name": "eps"
       }
     ],
     "smooth_labels": [

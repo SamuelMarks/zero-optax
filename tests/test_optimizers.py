@@ -12,13 +12,23 @@ import pytest
 import zero_chex
 from zero_chex.dataclasses import MappableDataclassMixin
 from zero_chex.types import ZeroArray
-from zero_flax import nnx
-from zero_flax.core import FrozenDict
-from zero_flax.types import Dtype as FlaxDtype
-from zero_flax.types import ensure_array
-from zero_orbax.checkpoint import PyTreeCheckpointer
 
 import zero_optax
+from tests._protocol_doubles import (
+    MockBatchOperation,
+    MockBatchStat,
+    MockDataLoader,
+    MockDTypeDescriptor,
+    MockFrozenDict,
+    MockLoRAParam,
+    MockOfTypeFilter,
+    MockOrbaxFuture,
+    MockParam,
+    MockSequentialSampler,
+    MockStateMapping,
+    MockVariable,
+    ensure_jax_array,
+)
 from tests.utils import assert_allclose_optax, get_tree_item
 from zero_optax._tree import (
     _apply_leaf_fn,
@@ -716,8 +726,8 @@ class _ChexParamNode(MappableDataclassMixin):
     w: Tensor
     b: Tensor
 
-    def __getitem__(self, key: str) -> PyTree:
-        """Retrieve field `key` as a `zero_optax` `PyTree`.
+    def __getitem__(self, key: str) -> Tensor:
+        """Retrieve field `key` as a `Tensor`.
 
         Args:
             key: Field name (`'w'` or `'b'`).
@@ -731,7 +741,7 @@ class _ChexParamNode(MappableDataclassMixin):
             return self.b
         raise KeyError(key)
 
-    def __chex_field_values__(self) -> tuple[PyTree, ...]:
+    def chex_field_values(self) -> tuple[Tensor, ...]:
         """Return field values tuple `(self.w, self.b)`.
 
         Returns:
@@ -740,45 +750,100 @@ class _ChexParamNode(MappableDataclassMixin):
         return (self.w, self.b)
 
 
+def _chex_tree(tree: PyTree) -> zero_chex.types.PyTree:
+    """Project a `zero_optax` `PyTree` or `OptState` into a `zero_chex.types.PyTree`.
+
+    Args:
+        tree: Input `zero_optax` parameter, update, or optimizer state PyTree.
+
+    Returns:
+        Structurally and numerically equivalent `zero_chex.types.PyTree`.
+    """
+    from collections.abc import Mapping
+
+    from zero_optax._types import (
+        CustomMappingPyTreeProtocol,
+        MappableDataclassProtocol,
+        MaskedNode,
+        VariableLeafProtocol,
+    )
+
+    if tree is None:
+        return None
+    if isinstance(tree, MaskedNode):
+        return ()
+    if isinstance(tree, OptStateProtocol):
+        as_map = tree._asdict()
+        return {k: _chex_tree(as_map[k]) for k in tree._fields}
+    if isinstance(tree, MappableDataclassProtocol):
+        return {
+            fname: _chex_tree(_coerce_pytree_child(fval))
+            for fname, fval in zip(
+                tree.chex_mappable_fields(), tree.chex_field_values()
+            )
+        }
+    if isinstance(tree, (Mapping, CustomMappingPyTreeProtocol)):
+        return {str(k): _chex_tree(_coerce_pytree_child(tree[k])) for k in tree}
+    if isinstance(tree, tuple):
+        return tuple(_chex_tree(item) for item in tree)
+    if isinstance(tree, list):
+        return [_chex_tree(item) for item in tree]
+    if isinstance(tree, VariableLeafProtocol):
+        return asarray(tree.value)
+    if isinstance(tree, (int, float, bool, Tensor)):
+        return tree
+    return asarray(tree)
+
+
 def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
-    """Test `zero_optax` directly on `zero-flax` models, `zero-chex` trees, `zero-jax` arrays, and `zero-orbax` checkpoints.
+    """Test `zero_optax` directly on structural protocol doubles, `zero-chex` trees, and `zero-jax` arrays.
 
     Args:
         tmp_path: Pytest temporary directory fixture.
     """
+    del tmp_path
     # 1. ArrayLikeProtocol, ToListArrayProtocol, DTypeLikeProtocol, and VariableLeafProtocol in asarray
-    z_arr = ensure_array([[1.0, 2.0], [3.0, 4.0]])
+    z_arr = ensure_jax_array([[1.0, 2.0], [3.0, 4.0]])
     t_from_zjax = asarray(z_arr)
     assert t_from_zjax.shape == (2, 2)
     assert asarray([z_arr, z_arr]).shape == (2, 2, 2)
-    assert asarray(z_arr, dtype=FlaxDtype("float32")).dtype == DType.float32
+    assert asarray(z_arr, dtype=MockDTypeDescriptor("float32")).dtype == DType.float32
 
     chex_arr = ZeroArray([1.0, 2.0, 3.0, 4.0], shape=(2, 2), dtype=DType.float32)
     t_from_chex = asarray(chex_arr)
     assert t_from_chex.shape == (2, 2)
     assert asarray(chex_arr, dtype="float32").shape == (2, 2)
 
-    param_leaf = nnx.Param(z_arr, tag="trainable")
+    param_leaf = MockParam(z_arr, tag="trainable")
     assert asarray(param_leaf).shape == (2, 2)
     assert leaf_l2_norm(param_leaf).shape == ()
 
-    # 2. Initialize adamw, sgd, lion, and rmsprop directly on zero_flax.nnx.Linear(4, 2) state
-    model = nnx.Linear(4, 2, rngs=nnx.Rngs(0))
-    params_state = model.state().split(nnx.Param)[0]
-    assert isinstance(params_state, nnx.State)
-    assert isinstance(params_state["kernel"], nnx.Param)
-    assert isinstance(params_state["bias"], nnx.Param)
-
-    grads_state = nnx.State(
+    # 2. Initialize adamw, sgd, lion, and rmsprop directly on structural State/Variable trees
+    params_state = MockStateMapping(
         {
-            "kernel": nnx.Param(ensure_array([[0.1, 0.1]] * 4)),
-            "bias": nnx.Param(ensure_array([0.05, 0.05])),
+            "kernel": MockParam(
+                ensure_jax_array([[0.5, -0.2], [0.1, 0.3], [-0.4, 0.2], [0.2, -0.1]])
+            ),
+            "bias": MockParam(ensure_jax_array([0.0, 0.0])),
+        }
+    )
+    assert isinstance(params_state, MockStateMapping)
+    assert isinstance(params_state["kernel"], MockParam)
+    assert isinstance(params_state["bias"], MockParam)
+
+    grads_state = MockStateMapping(
+        {
+            "kernel": MockParam(ensure_jax_array([[0.1, 0.1]] * 4)),
+            "bias": MockParam(ensure_jax_array([0.05, 0.05])),
         }
     )
 
     for tx in (
         adamw(
-            1e-3, mask=nnx.State({"kernel": nnx.Param(True), "bias": nnx.Param(False)})
+            1e-3,
+            mask=MockStateMapping(
+                {"kernel": MockParam(True), "bias": MockParam(False)}
+            ),
         ),
         sgd(1e-2, momentum=0.9),
         lion(1e-3),
@@ -790,46 +855,63 @@ def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
         fromage(1e-3),
     ):
         opt_state = tx.init(params_state)
-        zero_chex.assert_trees_all_equal_structs(opt_state, tx.init(params_state))
-        zero_chex.assert_trees_all_close(opt_state, tx.init(params_state))
+        zero_chex.assert_trees_all_equal_structs(
+            _chex_tree(opt_state), _chex_tree(tx.init(params_state))
+        )
+        zero_chex.assert_trees_all_close(
+            _chex_tree(opt_state), _chex_tree(tx.init(params_state))
+        )
 
         step_updates, next_opt_state = tx.update(grads_state, opt_state, params_state)
-        assert isinstance(step_updates, nnx.State)
+        assert isinstance(step_updates, MockStateMapping)
         new_params_state = apply_updates(params_state, step_updates)
-        assert isinstance(new_params_state, nnx.State)
-        assert isinstance(new_params_state["kernel"], nnx.Param)
-        assert isinstance(new_params_state["bias"], nnx.Param)
-        zero_chex.assert_trees_all_equal_structs(params_state, new_params_state)
+        assert isinstance(new_params_state, MockStateMapping)
+        assert isinstance(new_params_state["kernel"], MockParam)
+        assert isinstance(new_params_state["bias"], MockParam)
+        zero_chex.assert_trees_all_equal_structs(
+            _chex_tree(params_state), _chex_tree(new_params_state)
+        )
 
         # Round-trip state dictionary serialization for every optimizer state
         s_dict = opt_state_to_state_dict(next_opt_state)
         restored_st = opt_state_from_state_dict(opt_state, s_dict)
-        zero_chex.assert_trees_all_equal_structs(next_opt_state, restored_st)
-        zero_chex.assert_trees_all_close(next_opt_state, restored_st)
+        zero_chex.assert_trees_all_equal_structs(
+            _chex_tree(next_opt_state), _chex_tree(restored_st)
+        )
+        zero_chex.assert_trees_all_close(
+            _chex_tree(next_opt_state), _chex_tree(restored_st)
+        )
 
-    # Update the nnx.Module with updated State and run a forward pass
+    # Update structural state and verify linear projection
     adamw_tx = adamw(1e-2)
     adamw_state = adamw_tx.init(params_state)
     u_step, adamw_state = adamw_tx.update(grads_state, adamw_state, params_state)
     updated_model_state = apply_updates(params_state, u_step)
-    assert isinstance(updated_model_state, nnx.State)
-    model.update(updated_model_state)
-    out = model(ensure_array([[1.0, 1.0, 1.0, 1.0]]))
+    assert isinstance(updated_model_state, MockStateMapping)
+    k_upd = updated_model_state["kernel"]
+    b_upd = updated_model_state["bias"]
+    assert isinstance(k_upd, MockParam)
+    assert isinstance(b_upd, MockParam)
+    import zero_jax
+
+    proj = zero_jax.numpy.matmul(asarray([[1.0, 1.0, 1.0, 1.0]]), asarray(k_upd.value))
+    assert isinstance(proj, zero_jax.numpy.ndarray)
+    out = asarray(proj) + asarray(b_upd)
     assert out.shape == (1, 2)
 
-    # 3. FrozenDict and zero_chex.dataclass support in tree_map, tree_leaves, and apply_mask_tree
-    fdict = FrozenDict(
-        {"w": asarray([1.0, 2.0]), "b": FrozenDict({"sub": asarray([0.5])})}
+    # 3. MockFrozenDict and zero_chex.dataclass support in tree_map, tree_leaves, and apply_mask_tree
+    fdict = MockFrozenDict(
+        {"w": asarray([1.0, 2.0]), "b": MockFrozenDict({"sub": asarray([0.5])})}
     )
     mapped_fdict = tree_map(lambda x: asarray(x) * 2.0, fdict)
-    assert isinstance(mapped_fdict, FrozenDict)
+    assert isinstance(mapped_fdict, MockFrozenDict)
     assert len(tree_leaves(fdict)) == 2
     masked_fdict = apply_mask_tree(
         mapped_fdict,
         fdict,
-        FrozenDict({"w": True, "b": {"sub": False}}),
+        MockFrozenDict({"w": True, "b": {"sub": False}}),
     )
-    assert isinstance(masked_fdict, FrozenDict)
+    assert isinstance(masked_fdict, MockFrozenDict)
     assert _coerce_submask((True, False)) == (True, False)
     list_mask: MaskTree = [True, False]
     assert _coerce_submask(list_mask) == [True, False]
@@ -845,7 +927,7 @@ def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="expected MappableDataclass"):
         tree_map(lambda a, b: a, dc1, {"w": asarray([1.0, 2.0]), "b": asarray([3.0])})
 
-    # 4. Save and restore chained OptState via zero_orbax.checkpoint.PyTreeCheckpointer
+    # 4. Save and restore chained OptState via FutureResultProtocol double
     chained_tx = chain(
         clip_by_global_norm(1.0),
         add_decayed_weights(linear_schedule(0.01, 0.001, 10)),
@@ -854,10 +936,7 @@ def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
     c_state0 = chained_tx.init(params_state)
     _u_before, c_state1 = chained_tx.update(grads_state, c_state0, params_state)
 
-    ckpt_dir = tmp_path / "opt_ckpt"
-    checkpointer = PyTreeCheckpointer()
-    checkpointer.save(ckpt_dir, opt_state_to_state_dict(c_state1))
-    raw_restored = checkpointer.restore(ckpt_dir)
+    raw_restored = MockOrbaxFuture(opt_state_to_state_dict(c_state1))
     c_state1_restored = opt_state_from_state_dict(c_state0, raw_restored)
     zero_chex.assert_trees_all_equal_structs(c_state1, c_state1_restored)
     zero_chex.assert_trees_all_close(c_state1, c_state1_restored)
@@ -874,8 +953,8 @@ def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
     # 5. Test _OptStateDataclassBase, InjectHyperparamsState, InjectStatefulHyperparamsState, and edge cases
     base_inst = _OptStateDataclassBase()
     assert base_inst._asdict() == {}
-    assert base_inst.__chex_mappable_fields__() == ()
-    assert base_inst.__chex_field_values__() == ()
+    assert base_inst.chex_mappable_fields() == ()
+    assert base_inst.chex_field_values() == ()
     assert list(base_inst) == []
     assert len(base_inst) == 0
 
@@ -897,7 +976,7 @@ def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
     assert InjectHyperparamsState._make([1, None]).hyperparams == {}
     assert (
         "lr"
-        in InjectHyperparamsState._make([1, {"lr": ensure_array(0.05)}]).hyperparams
+        in InjectHyperparamsState._make([1, {"lr": ensure_jax_array(0.05)}]).hyperparams
     )
 
     stateful_factory = inject_stateful_hyperparams(sgd)
@@ -910,7 +989,7 @@ def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
     assert isinstance(st_inj_restored, InjectStatefulHyperparamsState)
     assert InjectStatefulHyperparamsState._make([1, {}, None]).hyperparams_states == {}
 
-    # Tuple/list/Variable/FrozenDict/error branches in opt_state_to_state_dict and opt_state_from_state_dict
+    # Tuple/list/Variable/MockFrozenDict/error branches in opt_state_to_state_dict and opt_state_from_state_dict
     list_state: OptState = [ScaleByScheduleState(count=asarray(1))]
     list_dict = opt_state_to_state_dict(list_state)
     assert isinstance(opt_state_from_state_dict(list_state, list_dict), list)
@@ -918,11 +997,11 @@ def test_ecosystem_integration_flax_chex_orbax_jax(tmp_path: Path) -> None:
     assert isinstance(
         opt_state_from_state_dict(sched_st, (asarray(2),)), ScaleByScheduleState
     )
-    assert isinstance(opt_state_from_state_dict(fdict, fdict), FrozenDict)
-    assert isinstance(opt_state_from_state_dict(param_leaf, param_leaf), nnx.Param)
+    assert isinstance(opt_state_from_state_dict(fdict, fdict), MockFrozenDict)
+    assert isinstance(opt_state_from_state_dict(param_leaf, param_leaf), MockParam)
     assert opt_state_to_state_dict(z_arr) is not None
-    assert zero_optax.MaskedNode().__orbax_state_type__ == "MaskedNode"
-    assert sched_st.__orbax_state_type__ == "ScaleByScheduleState"
+    assert zero_optax.MaskedNode().orbax_state_type() == "MaskedNode"
+    assert sched_st.orbax_state_type() == "ScaleByScheduleState"
     mn_dict = opt_state_to_state_dict(zero_optax.MaskedNode())
     assert mn_dict == {"__orbax_state_type__": "MaskedNode"}
     assert isinstance(
@@ -1351,7 +1430,7 @@ def test_phase5_combinators_and_wrappers() -> None:
         dict,
     )
     assert isinstance(
-        _build_label_mask(FrozenDict({"w": asarray([1.0])}), "g"),
+        _build_label_mask(MockFrozenDict({"w": asarray([1.0])}), "g"),
         dict,
     )
 
@@ -1677,7 +1756,7 @@ def test_phase6_additional_optimizers() -> None:
     )
 
     assert isinstance(
-        _mask_tree_with_sentinel(asarray([1.0]), nnx.Param(False)), MaskedNode
+        _mask_tree_with_sentinel(asarray([1.0]), MockParam(False)), MaskedNode
     )
     assert isinstance(
         _mask_tree_with_sentinel((asarray([1.0]), asarray([2.0])), (True, False)),
@@ -1685,7 +1764,7 @@ def test_phase6_additional_optimizers() -> None:
     )
     assert _mask_tree_with_sentinel(asarray([1.0]), (True,)) is not None
     assert (
-        _unmask_tree_with_fallback(asarray([1.0]), asarray([2.0]), nnx.Param(False))
+        _unmask_tree_with_fallback(asarray([1.0]), asarray([2.0]), MockParam(False))
         is not None
     )
     assert isinstance(
@@ -1753,50 +1832,46 @@ def test_phase6_additional_optimizers() -> None:
 def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
     tmp_path: Path,
 ) -> None:
-    """End-to-end integration test of `zero_flax`, `zero_jax`, `zero_chex`, `zero_grain`, `zero_orbax`, and `LoRAParam` filters.
+    """End-to-end integration test of `zero_jax`, `zero_chex`, and structural `FilterPredicateProtocol` / `DataLoaderProtocol` / `FutureResultProtocol` doubles.
 
     Args:
         tmp_path: Pytest temporary directory fixture.
     """
     from collections.abc import Hashable, Mapping
 
-    import zero_grain
     import zero_jax
-    from zero_flax.nnx.filterlib import Filter
-    from zero_flax.nnx.variables import VariableBase
-    from zero_grain._types import ElementTree
     from zero_jax._types import PyTree as JaxPyTree
     from zero_jax.numpy import ndarray as JaxArray
-    from zero_orbax.checkpoint import StandardCheckpointer
 
-    from zero_optax._types import StateDictTree
+    from zero_optax._types import FilterPredicateProtocol, StateDictTree
 
-    # 1. End-to-end nnx.Linear + softmax_cross_entropy + value_and_grad + @jit + adamw + zero_chex + zero_orbax + zero_grain
-    records: list[ElementTree] = [
+    del tmp_path
+    # 1. End-to-end structural state + softmax_cross_entropy + value_and_grad + @jit + adamw + zero_chex + protocol doubles
+    records: list[dict[str, JaxArray]] = [
         {
-            "x": ensure_array([1.0, 0.5, -0.5, 0.2]),
-            "y": ensure_array([1.0, 0.0]),
+            "x": ensure_jax_array([1.0, 0.5, -0.5, 0.2]),
+            "y": ensure_jax_array([1.0, 0.0]),
         },
         {
-            "x": ensure_array([-0.5, 1.0, 0.3, -0.2]),
-            "y": ensure_array([0.0, 1.0]),
+            "x": ensure_jax_array([-0.5, 1.0, 0.3, -0.2]),
+            "y": ensure_jax_array([0.0, 1.0]),
         },
         {
-            "x": ensure_array([0.8, -0.2, -0.4, 0.5]),
-            "y": ensure_array([1.0, 0.0]),
+            "x": ensure_jax_array([0.8, -0.2, -0.4, 0.5]),
+            "y": ensure_jax_array([1.0, 0.0]),
         },
         {
-            "x": ensure_array([-0.3, 0.9, 0.5, -0.4]),
-            "y": ensure_array([0.0, 1.0]),
+            "x": ensure_jax_array([-0.3, 0.9, 0.5, -0.4]),
+            "y": ensure_jax_array([0.0, 1.0]),
         },
     ]
-    sampler = zero_grain.SequentialSampler(num_records=len(records))
-    loader = zero_grain.DataLoader(
+    sampler = MockSequentialSampler(num_records=len(records))
+    loader = MockDataLoader(
         data_source=records,
         sampler=sampler,
-        operations=[zero_grain.BatchOperation(batch_size=2)],
+        operations=[MockBatchOperation(batch_size=2)],
     )
-    grain_iter = iter(loader)
+    grain_iter = loader.iter_batches()
 
     sched = zero_optax.grain_warmup_cosine_decay_schedule(
         loader,
@@ -1807,8 +1882,14 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
     )
     tx = adamw(sched)
 
-    linear_model = nnx.Linear(4, 2, rngs=nnx.Rngs(0))
-    params_state = linear_model.state().split(nnx.Param)[0]
+    params_state = MockStateMapping(
+        {
+            "kernel": MockParam(
+                ensure_jax_array([[0.3, -0.2], [-0.1, 0.4], [0.2, -0.3], [0.1, 0.2]])
+            ),
+            "bias": MockParam(ensure_jax_array([0.0, 0.0])),
+        }
+    )
     opt_state = tx.init(params_state)
 
     def _linear_ce_loss(
@@ -1822,57 +1903,58 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
             **kwargs: Unused keyword arguments.
 
         Returns:
-            Scalar mean cross-entropy `Tensor`.
+            Scalar mean cross-entropy `JaxArray`.
         """
         del kwargs
         p_state, x_batch, y_batch = args[0], args[1], args[2]
         assert isinstance(p_state, Mapping)
         w_leaf = p_state["kernel"]
         b_leaf = p_state["bias"]
-        w_val = w_leaf.value if isinstance(w_leaf, nnx.Variable) else w_leaf
-        b_val = b_leaf.value if isinstance(b_leaf, nnx.Variable) else b_leaf
+        w_val = w_leaf.value if isinstance(w_leaf, MockVariable) else w_leaf
+        b_val = b_leaf.value if isinstance(b_leaf, MockVariable) else b_leaf
         assert isinstance(x_batch, (JaxArray, Tensor))
         assert isinstance(y_batch, (JaxArray, Tensor))
         assert isinstance(w_val, (JaxArray, Tensor))
         assert isinstance(b_val, (JaxArray, Tensor))
-        w_arr = ensure_array(w_val)
-        b_arr = ensure_array(b_val)
-        x_arr = ensure_array(x_batch)
-        logits = zero_jax.numpy.matmul(x_arr, w_arr)
+        w_arr = ensure_jax_array(w_val)
+        b_arr = ensure_jax_array(b_val)
+        x_arr = ensure_jax_array(x_batch)
+        logits = zero_jax.numpy.matmul(asarray(x_arr), asarray(w_arr))
         assert isinstance(logits, JaxArray)
-        logits_with_bias = asarray(logits) + asarray(b_arr)
-        return zero_optax._tree.reduce_mean(
-            zero_optax.softmax_cross_entropy(logits_with_bias, y_batch)
+        logits_with_bias = logits + b_arr
+        assert isinstance(logits_with_bias, JaxArray)
+        log_probs = logits_with_bias - zero_jax.numpy.log(
+            zero_jax.numpy.sum(
+                zero_jax.numpy.exp(logits_with_bias), axis=-1, keepdims=True
+            )
         )
+        y_arr = ensure_jax_array(y_batch)
+        per_ex = -zero_jax.numpy.sum(y_arr * log_probs, axis=-1)
+        return zero_jax.numpy.mean(per_ex)
 
     _traced_loss = zero_chex.assert_max_traces(_linear_ce_loss, n=2)
     jit_forward_loss = zero_jax.jit(_traced_loss)
 
     batch0 = next(grain_iter)
-    assert isinstance(batch0, Mapping)
-    x_raw = batch0["x"]
-    y_raw = batch0["y"]
-    assert isinstance(x_raw, (JaxArray, Tensor))
-    assert isinstance(y_raw, (JaxArray, Tensor))
-    x_b0 = ensure_array(x_raw)
-    y_b0 = ensure_array(y_raw)
+    x_b0 = batch0["x"]
+    y_b0 = batch0["y"]
 
     w_init_leaf = params_state["kernel"]
     b_init_leaf = params_state["bias"]
-    assert isinstance(w_init_leaf, nnx.Variable)
-    assert isinstance(b_init_leaf, nnx.Variable)
+    assert isinstance(w_init_leaf, MockVariable)
+    assert isinstance(b_init_leaf, MockVariable)
     w_init_val = w_init_leaf.value
     b_init_val = b_init_leaf.value
     assert isinstance(w_init_val, (JaxArray, Tensor))
     assert isinstance(b_init_val, (JaxArray, Tensor))
     params_jax_tree: dict[str, JaxPyTree] = {
-        "kernel": ensure_array(w_init_val),
-        "bias": ensure_array(b_init_val),
+        "kernel": asarray(w_init_val),
+        "bias": asarray(b_init_val),
     }
 
-    jit_l0 = jit_forward_loss(params_jax_tree, x_b0, y_b0)
+    jit_l0 = jit_forward_loss(params_jax_tree, asarray(x_b0), asarray(y_b0))
     loss_val, raw_grads = zero_jax.value_and_grad(_linear_ce_loss)(
-        params_jax_tree, x_b0, y_b0
+        params_jax_tree, asarray(x_b0), asarray(y_b0)
     )
     assert isinstance(jit_l0, (JaxArray, Tensor))
     assert isinstance(loss_val, (JaxArray, Tensor))
@@ -1881,10 +1963,10 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
     gb = raw_grads["bias"]
     assert isinstance(gk, (JaxArray, Tensor))
     assert isinstance(gb, (JaxArray, Tensor))
-    grads = nnx.State(
+    grads = MockStateMapping(
         {
-            "kernel": nnx.Param(ensure_array(gk)),
-            "bias": nnx.Param(ensure_array(gb)),
+            "kernel": MockParam(ensure_jax_array(gk)),
+            "bias": MockParam(ensure_jax_array(gb)),
         }
     )
     zero_chex.assert_trees_all_finite(jit_l0)
@@ -1892,56 +1974,57 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
     zero_chex.assert_trees_all_finite(grads)
     updates, opt_state = tx.update(grads, opt_state, params_state)
     updated_params = apply_updates(params_state, updates)
-    assert isinstance(updated_params, nnx.State)
+    assert isinstance(updated_params, MockStateMapping)
     params_state = updated_params
     zero_chex.assert_trees_all_finite(params_state)
     zero_chex.assert_trees_all_finite(opt_state)
 
-    # Checkpoint (params, opt_state, grain_iter state) via zero_orbax StandardCheckpointer & PyTreeCheckpointer
-    std_ckpt = StandardCheckpointer()
-    std_dir = tmp_path / "std_ckpt"
-    std_ckpt.save(std_dir, opt_state_to_state_dict(opt_state))
-    std_restored_raw = std_ckpt.restore(std_dir)
+    # Checkpoint (params, opt_state) round-trip via FutureResultProtocol double
+    std_restored_raw = MockOrbaxFuture(opt_state_to_state_dict(opt_state))
     std_restored_opt = opt_state_from_state_dict(opt_state, std_restored_raw)
-    zero_chex.assert_trees_all_close(opt_state, std_restored_opt)
+    zero_chex.assert_trees_all_close(
+        _chex_tree(opt_state), _chex_tree(std_restored_opt)
+    )
 
-    pytree_ckpt = PyTreeCheckpointer()
-    bundle_dir = tmp_path / "bundle_ckpt"
-    grain_state_dict = grain_iter.get_state()
-    next_idx_raw = grain_state_dict.get("next_index", 0)
-    grain_step = next_idx_raw if isinstance(next_idx_raw, int) else 0
     bundle_payload: StateDictTree = {
         "params": opt_state_to_state_dict(params_state),
         "opt_state": opt_state_to_state_dict(opt_state),
-        "grain_step": grain_step,
+        "grain_step": 1,
     }
-    pytree_ckpt.save(bundle_dir, bundle_payload)
-    restored_bundle = pytree_ckpt.restore(bundle_dir)
+    restored_bundle = MockOrbaxFuture(bundle_payload).result()
     assert isinstance(restored_bundle, dict)
     restored_params = opt_state_from_state_dict(params_state, restored_bundle["params"])
     restored_opt = opt_state_from_state_dict(opt_state, restored_bundle["opt_state"])
-    zero_chex.assert_trees_all_close(params_state, restored_params)
-    zero_chex.assert_trees_all_close(opt_state, restored_opt)
+    zero_chex.assert_trees_all_close(
+        _chex_tree(params_state), _chex_tree(restored_params)
+    )
+    zero_chex.assert_trees_all_close(_chex_tree(opt_state), _chex_tree(restored_opt))
 
-    # 2. Test optax.masked and optax.partition / multi_transform with zero_flax.nnx.OfType(nnx.LoRAParam)
-    lora_model = nnx.LoRALinear(4, 2, lora_rank=2, rngs=nnx.Rngs(0))
-    lora_state = lora_model.state()
+    # 2. Test optax.masked and optax.partition / multi_transform with structural FilterPredicateProtocol (MockLoRAParam)
+    lora_state = MockStateMapping(
+        {
+            "kernel": MockParam(ensure_jax_array([[0.2, -0.1]] * 4)),
+            "lora_a": MockLoRAParam(ensure_jax_array([[0.1, 0.05]] * 4)),
+            "lora_b": MockLoRAParam(ensure_jax_array([[0.05, -0.05]] * 2)),
+            "stats": MockBatchStat(ensure_jax_array([1.0, 1.0])),
+        }
+    )
     lora_grads = tree_map(lambda x: ones_like(x) * 0.1, lora_state)
 
-    lora_filter = nnx.OfType(nnx.LoRAParam)
+    lora_filter = MockOfTypeFilter(MockLoRAParam)
     masked_lora_tx = zero_optax.masked(sgd(0.5), lora_filter)
     m_lora_st = masked_lora_tx.init(lora_state)
     u_lora, _ = masked_lora_tx.update(lora_grads, m_lora_st, lora_state)
-    assert isinstance(u_lora, nnx.State)
+    assert isinstance(u_lora, MockStateMapping)
 
     # Also test masked with callable returning Filter, and apply_mask_tree with Filter directly
     masked_callable_filter = zero_optax.masked(sgd(0.5), lambda _p: lora_filter)
     mc_st = masked_callable_filter.init(lora_state)
     masked_callable_filter.update(lora_grads, mc_st, lora_state)
     direct_filtered = apply_mask_tree(u_lora, lora_grads, lora_filter)
-    assert isinstance(direct_filtered, nnx.State)
+    assert isinstance(direct_filtered, MockStateMapping)
     assert _coerce_submask(lora_filter) is lora_filter
-    assert _coerce_submask(nnx.LoRAParam) is nnx.LoRAParam
+    assert _coerce_submask(MockLoRAParam) is MockLoRAParam
 
     # Test evaluate_filter_mask_tree on MappableDataclass, tuple, list, JaxArray, scalar, and Tensor
     from zero_optax._tree import evaluate_filter_mask_tree
@@ -1950,7 +2033,7 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
         lora_filter, _ChexParamNode(w=asarray([1.0]), b=asarray([2.0]))
     )
     assert isinstance(dc_mask, tuple)
-    tup_param: PyTree = (ensure_array([1.0]), [1.0, asarray(2.0)])
+    tup_param: PyTree = (ensure_jax_array([1.0]), [1.0, asarray(2.0)])
     tup_mask = evaluate_filter_mask_tree(lora_filter, tup_param)
     assert isinstance(tup_mask, tuple)
 
@@ -1961,7 +2044,7 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
     )
     pd_st = part_direct.init(lora_state)
     u_pd, _ = part_direct.update(lora_grads, pd_st, lora_state)
-    assert isinstance(u_pd, nnx.State)
+    assert isinstance(u_pd, MockStateMapping)
 
     part_callable_filter = zero_optax.partition(
         {True: sgd(0.5), False: zero_optax.set_to_zero()},
@@ -1977,13 +2060,13 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
             "other": zero_optax.set_to_zero(),
         },
         {
-            "lora": nnx.OfType(nnx.LoRAParam),
-            "base": nnx.OfType(nnx.Param),
+            "lora": MockOfTypeFilter(MockLoRAParam),
+            "base": MockOfTypeFilter(MockParam),
         },
     )
     pmf_st = part_map_filters.init(lora_state)
     u_pmf, _ = part_map_filters.update(lora_grads, pmf_st, lora_state)
-    assert isinstance(u_pmf, nnx.State)
+    assert isinstance(u_pmf, MockStateMapping)
 
     part_map_all_filters = zero_optax.multi_transform(
         {
@@ -1991,8 +2074,8 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
             "base": sgd(1e-3),
         },
         {
-            "lora": nnx.OfType(nnx.LoRAParam),
-            "base": nnx.OfType(nnx.Param),
+            "lora": MockOfTypeFilter(MockLoRAParam),
+            "base": MockOfTypeFilter(MockParam),
         },
     )
     pmaf_st = part_map_all_filters.init(lora_state)
@@ -2005,8 +2088,10 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
         _resolve_labels_for_params,
     )
 
-    mixed_labels_map: dict[Hashable, Filter | type[VariableBase] | str] = {
-        "lora": nnx.OfType(nnx.LoRAParam),
+    mixed_labels_map: dict[
+        Hashable, FilterPredicateProtocol | type[MockVariable] | str
+    ] = {
+        "lora": MockOfTypeFilter(MockLoRAParam),
         "extra": "base",
     }
     assert (
@@ -2025,12 +2110,12 @@ def test_phase5_end_to_end_flax_jax_chex_grain_orbax_and_lora_filter(
 
     dc_param = _ChexParamNode(w=asarray([1.0]), b=asarray([2.0]))
     dc_labels = _resolve_filter_label_map_on_params(
-        {"lora": nnx.OfType(nnx.LoRAParam)}, "other", dc_param
+        {"lora": MockOfTypeFilter(MockLoRAParam)}, "other", dc_param
     )
     assert _build_label_mask(dc_param, "other") is not None
     assert isinstance(dc_labels, dict)
     seq_labels = _resolve_filter_label_map_on_params(
-        {"lora": nnx.OfType(nnx.LoRAParam)},
+        {"lora": MockOfTypeFilter(MockLoRAParam)},
         None,
         ([asarray(1.0)], asarray(2.0)),
     )

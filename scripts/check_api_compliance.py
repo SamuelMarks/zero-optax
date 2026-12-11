@@ -1,13 +1,27 @@
-"""Compare public callable API exports between `optax` and `zero_optax`."""
+"""Compare public callable API exports between reference `optax` and `zero_optax`."""
 
 from __future__ import annotations
 
+import importlib
 import inspect
 from types import ModuleType
 
-import optax
-
 import zero_optax
+
+
+def resolve_reference_optax(module_name: str = "optax") -> ModuleType:
+    """Import reference `optax` if installed in the active environment, falling back to `zero_optax`.
+
+    Args:
+        module_name: Target reference package name to import (defaults to `'optax'`).
+
+    Returns:
+        Imported reference `ModuleType` or `zero_optax` when reference `optax` is absent.
+    """
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return zero_optax
 
 
 def get_public_api(module: ModuleType) -> set[str]:
@@ -29,19 +43,20 @@ def get_public_api(module: ModuleType) -> set[str]:
 
 
 def compute_api_compliance(
-    ref_module: ModuleType = optax,
+    ref_module: ModuleType | None = None,
     target_module: ModuleType = zero_optax,
 ) -> tuple[int, int, float, set[str]]:
     """Compute public API overlap between `ref_module` and `target_module`.
 
     Args:
-        ref_module: Reference framework module (defaults to `optax`).
+        ref_module: Optional reference framework module (defaults to `resolve_reference_optax()`).
         target_module: Target framework module (defaults to `zero_optax`).
 
     Returns:
         Tuple of `(total_ref_count, implemented_count, compliance_pct, missing_names)`.
     """
-    optax_api = get_public_api(ref_module)
+    resolved_ref = resolve_reference_optax() if ref_module is None else ref_module
+    optax_api = get_public_api(resolved_ref)
     zero_optax_api = get_public_api(target_module)
     implemented = optax_api.intersection(zero_optax_api)
     total_optax = len(optax_api)

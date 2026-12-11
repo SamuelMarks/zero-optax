@@ -5,13 +5,12 @@ from __future__ import annotations
 import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import NamedTuple, Protocol, Union
-
-from typing_extensions import TypeGuard
+from typing import NamedTuple, Protocol, TypeGuard, Union
 
 from zero_optax._tree import (
     arange,
     asarray,
+    concrete_shape,
     reshape,
     tree_leaves,
     tree_zeros_like,
@@ -343,7 +342,7 @@ def _numerical_value_and_grad(
             continue
         t = asarray(leaf)
         flat_vals.extend(_flatten_tensor_floats(t))
-        meta.append((t.shape, t.dtype.value))
+        meta.append((concrete_shape(t), t.dtype.value))
 
     n_params = len(flat_vals)
     flat_p_t = asarray(flat_vals)

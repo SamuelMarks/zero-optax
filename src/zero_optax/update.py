@@ -2,21 +2,59 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import zero_chex
+from zero_chex.types import PyTree as ChexPyTree
 
 from zero_optax._tree import (
+    _coerce_pytree_child,
     asarray,
     tree_l2_norm,
     tree_map,
     where,
 )
 from zero_optax._types import (
+    CustomMappingPyTreeProtocol,
+    MappableDataclassProtocol,
+    MaskedNode,
     Params,
     PyTree,
     Tensor,
     TensorLeaf,
     Updates,
 )
+
+
+def _to_chex_struct_tree(tree: PyTree) -> ChexPyTree:
+    """Project a `zero_optax` `PyTree` onto an isomorphic `zero_chex.types.PyTree` for structural assertion.
+
+    Args:
+        tree: Input `zero_optax` parameter or update PyTree.
+
+    Returns:
+        Structurally equivalent `ChexPyTree` preserving container keys, field order, and leaf positions.
+    """
+    if isinstance(tree, MaskedNode):
+        return ()
+    if isinstance(tree, MappableDataclassProtocol):
+        return {
+            fname: _to_chex_struct_tree(_coerce_pytree_child(fval))
+            for fname, fval in zip(
+                tree.chex_mappable_fields(), tree.chex_field_values()
+            )
+        }
+    if isinstance(tree, (Mapping, CustomMappingPyTreeProtocol)):
+        return {
+            str(k): _to_chex_struct_tree(_coerce_pytree_child(tree[k])) for k in tree
+        }
+    if isinstance(tree, tuple):
+        return tuple(_to_chex_struct_tree(item) for item in tree)
+    if isinstance(tree, list):
+        return [_to_chex_struct_tree(item) for item in tree]
+    if tree is None:
+        return None
+    return 0
 
 
 def apply_updates(params: Params, updates: Updates) -> Params:
@@ -29,7 +67,9 @@ def apply_updates(params: Params, updates: Updates) -> Params:
     Returns:
         Updated parameters PyTree `params + updates`.
     """
-    zero_chex.assert_trees_all_equal_structs(params, updates)
+    zero_chex.assert_trees_all_equal_structs(
+        _to_chex_struct_tree(params), _to_chex_struct_tree(updates)
+    )
 
     def _add_leaf(p: TensorLeaf, u: TensorLeaf) -> TensorLeaf:
         """Add update leaf `u` to parameter leaf `p`.
@@ -65,7 +105,9 @@ def incremental_update(
     Returns:
         Interpolated parameter PyTree.
     """
-    zero_chex.assert_trees_all_equal_structs(new_tensors, old_tensors)
+    zero_chex.assert_trees_all_equal_structs(
+        _to_chex_struct_tree(new_tensors), _to_chex_struct_tree(old_tensors)
+    )
 
     def _interp_leaf(new_v: TensorLeaf, old_v: TensorLeaf) -> TensorLeaf:
         """Interpolate between `new_v` and `old_v`.
@@ -103,7 +145,9 @@ def periodic_update(
     Returns:
         `new_tensors` when `steps % update_period == 0`, otherwise `old_tensors`.
     """
-    zero_chex.assert_trees_all_equal_structs(new_tensors, old_tensors)
+    zero_chex.assert_trees_all_equal_structs(
+        _to_chex_struct_tree(new_tensors), _to_chex_struct_tree(old_tensors)
+    )
     should_update = (asarray(steps) % update_period) == 0
 
     def _select_leaf(new_v: TensorLeaf, old_v: TensorLeaf) -> TensorLeaf:

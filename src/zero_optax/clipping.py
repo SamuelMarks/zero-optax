@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from zero_optax._algebra.errors import (
+    MissingParamsDomainFault,
+    raise_optax_boundary,
+    raise_optax_domain_error,
+)
+from zero_optax._algebra.identifiers import validate_non_negative_scalar
 from zero_optax._tree import (
     asarray,
+    concrete_shape,
     maximum,
     minimum,
     reduce_mean,
@@ -225,8 +232,11 @@ def adaptive_grad_clip(
         """
         del state
         if params is None:
-            raise ValueError(
-                "`params` must be provided to `adaptive_grad_clip` update."
+            raise_optax_domain_error(
+                MissingParamsDomainFault(
+                    transform_name="adaptive_grad_clip",
+                    detail="`params` must be provided to `adaptive_grad_clip` update.",
+                )
             )
 
         def _agc_leaf(u: TensorLeaf, p: TensorLeaf) -> TensorLeaf:
@@ -332,12 +342,17 @@ def per_example_global_norm_clip(
     Raises:
         ValueError: If `l2_norm_clip < 0`.
     """
-    if l2_norm_clip < 0.0:
-        raise ValueError(f"l2_norm_clip must be >= 0, got {l2_norm_clip}.")
+    raise_optax_boundary(
+        validate_non_negative_scalar(
+            l2_norm_clip,
+            param_name="l2_norm_clip",
+            message=f"l2_norm_clip must be >= 0, got {l2_norm_clip}.",
+        )
+    )
     leaves = [asarray(leaf) for leaf in tree_leaves(grads) if leaf is not None]
     if not leaves:
         return grads, asarray(0, dtype="int32")
-    batch_size = leaves[0].shape[0]
+    batch_size = concrete_shape(leaves[0])[0]
     sq_norms = zeros((batch_size,), dtype=leaves[0].dtype)
     for leaf_t in leaves:
         if leaf_t.ndim > 1:

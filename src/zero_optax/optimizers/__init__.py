@@ -8,15 +8,15 @@ from zero_optax.optimizers.adafactor import (
     adafactor,
     scale_by_factored_rms,
 )
-from zero_optax.optimizers.adagrad import AdagradState, adagrad
-from zero_optax.optimizers.adam import AdamState, adam
+from zero_optax.optimizers.adagrad import AdagradState, adagrad, nadagrad
+from zero_optax.optimizers.adam import AdamState, adam, nadam
 from zero_optax.optimizers.adamax import (
     ScaleByAdamaxState,
     adamax,
     scale_by_adamax,
 )
 from zero_optax.optimizers.adamaxw import adamaxw
-from zero_optax.optimizers.adamw import AdamwState, adamw
+from zero_optax.optimizers.adamw import AdamwState, adamw, nadamw
 from zero_optax.optimizers.amsgrad import amsgrad
 from zero_optax.optimizers.fromage import FromageState, fromage
 from zero_optax.optimizers.lamb import LambState, lamb
@@ -86,6 +86,9 @@ __all__ = [
     "lars",
     "lbfgs",
     "lion",
+    "nadagrad",
+    "nadam",
+    "nadamw",
     "noisy_sgd",
     "novograd",
     "optimistic_gradient_descent",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from zero_optax._tree import (
     asarray,
+    concrete_shape,
     expand_dims,
     reduce_mean,
     reduce_sum,
@@ -36,7 +37,7 @@ def binary_dice_loss(
     preds = asarray(predictions)
     targs = asarray(targets)
     default_axis: int | tuple[int, ...] | None = 0 if preds.ndim == 1 else None
-    if preds.ndim == targs.ndim and preds.shape[-1] != 1:
+    if preds.ndim == targs.ndim and concrete_shape(preds)[-1] != 1:
         preds = expand_dims(preds, axis=-1)
         targs = expand_dims(targs, axis=-1)
     return dice_loss(
@@ -94,7 +95,11 @@ def dice_loss(
         targs = expand_dims(targs, axis=-1)
 
     if apply_softmax:
-        probs = sigmoid(preds) if preds.shape[-1] == 1 else softmax(preds, axis=-1)
+        probs = (
+            sigmoid(preds)
+            if concrete_shape(preds)[-1] == 1
+            else softmax(preds, axis=-1)
+        )
     else:
         probs = preds
 
@@ -126,7 +131,7 @@ def dice_loss(
     if class_weights is not None:
         per_class_loss = per_class_loss * asarray(class_weights)
 
-    if ignore_background and probs.shape[-1] > 1:
+    if ignore_background and concrete_shape(probs)[-1] > 1:
         per_class_loss = per_class_loss[..., 1:]
 
     if reduction == "none":
@@ -162,7 +167,7 @@ def multiclass_generalized_dice_loss(
     class_frequencies = reduce_sum(targs, axis=freq_axes) if freq_axes != () else targs
     raw_weights = 1.0 / (class_frequencies * class_frequencies + 1e-7)
     weight_sum = reduce_sum(raw_weights, axis=-1, keepdims=True)
-    num_classes = float(targs.shape[-1])
+    num_classes = float(concrete_shape(targs)[-1])
     class_weights = (
         raw_weights / where(weight_sum == 0.0, 1.0, weight_sum) * num_classes
     )

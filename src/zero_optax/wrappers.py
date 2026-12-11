@@ -6,6 +6,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, Union
 
+from zero_optax._algebra.errors import (
+    MissingParamsDomainFault,
+    OptStateTypeDomainFault,
+    raise_optax_boundary,
+    raise_optax_domain_error,
+)
+from zero_optax._algebra.identifiers import validate_positive_steps
+from zero_optax._algebra.witnesses import pytree_leaves_all
 from zero_optax._tree import (
     INF,
     _coerce_pytree_child,
@@ -15,6 +23,7 @@ from zero_optax._tree import (
     abs_tensor,
     apply_mask_tree,
     asarray,
+    concrete_shape,
     reduce_sum,
     reshape,
     resolve_mask,
@@ -200,6 +209,23 @@ class MultiStepsState(_OptStateDataclassBase):
         )
 
 
+def _is_finite_leaf(leaf: TensorLeaf) -> bool:
+    """Check whether a single PyTree leaf contains exclusively finite elements.
+
+    Args:
+        leaf: Candidate `TensorLeaf` value.
+
+    Returns:
+        True if `leaf` is `None`, `MaskedNode`, or has zero `NaN` and zero `Inf` elements.
+    """
+    if leaf is None or isinstance(leaf, MaskedNode):
+        return True
+    t = asarray(leaf)
+    nan_cnt = int(reduce_sum(t != t).item())
+    inf_cnt = int(reduce_sum(abs_tensor(t) == INF).item())
+    return nan_cnt == 0 and inf_cnt == 0
+
+
 def skip_not_finite(
     updates: Updates,
     gradient_step: Tensor,
@@ -216,16 +242,8 @@ def skip_not_finite(
         Tuple `(should_skip, info_dict)`.
     """
     del gradient_step, params
-    has_bad = False
-    for leaf in tree_leaves(updates):
-        if leaf is not None and not isinstance(leaf, MaskedNode):
-            t = asarray(leaf)
-            nan_cnt = int(reduce_sum(t != t).item())
-            inf_cnt = int(reduce_sum(abs_tensor(t) == INF).item())
-            if nan_cnt > 0 or inf_cnt > 0:
-                has_bad = True
-                break
-    flag = asarray(has_bad)
+    all_finite = pytree_leaves_all(tree_leaves(updates), _is_finite_leaf)
+    flag = asarray(not all_finite)
     return flag, {"should_skip": flag}
 
 
@@ -484,7 +502,7 @@ def _flatten_pytree_to_1d(
             continue
         t = asarray(leaf)
         flat_vals.extend(_flatten_tensor_floats(t))
-        meta.append((t.shape, t.dtype.value))
+        meta.append((concrete_shape(t), t.dtype.value))
     return asarray(flat_vals), meta
 
 
@@ -602,8 +620,13 @@ def lookahead(
     Raises:
         ValueError: If `sync_period < 1`.
     """
-    if sync_period < 1:
-        raise ValueError("Synchronization period must be >= 1.")
+    raise_optax_boundary(
+        validate_positive_steps(
+            sync_period,
+            param_name="sync_period",
+            message="Synchronization period must be >= 1.",
+        )
+    )
 
     def init_fn(params: Params) -> LookaheadState:
         """Initialize `LookaheadState` from `LookaheadParams` or standard `Params`.
@@ -642,11 +665,20 @@ def lookahead(
             ValueError: If `params` is None.
         """
         if not isinstance(state, LookaheadState):
-            raise TypeError(
-                f"Expected LookaheadState in lookahead, got {type(state)!r}."
+            raise_optax_domain_error(
+                OptStateTypeDomainFault(
+                    expected_state="LookaheadState",
+                    actual_type=repr(type(state)),
+                    transform_name="lookahead",
+                )
             )
         if params is None:
-            raise ValueError("`params` must be provided to `lookahead` update.")
+            raise_optax_domain_error(
+                MissingParamsDomainFault(
+                    transform_name="lookahead",
+                    detail="`params` must be provided to `lookahead` update.",
+                )
+            )
         fast_p = params.fast if isinstance(params, LookaheadParams) else params
         slow_p = (
             params.slow if isinstance(params, LookaheadParams) else state.slow_params
@@ -687,6 +719,33 @@ def lookahead(
         )
 
     return GradientTransformation(init_fn, update_fn)
+
+
+class Lookahead(GradientTransformation[LookaheadState]):
+    """Class-based Lookahead meta-optimizer synchronizing fast and slow parameters every `sync_period` steps."""
+
+    def __init__(
+        self,
+        fast_optimizer: GradientTransformation[OptState],
+        sync_period: int,
+        slow_step_size: float,
+        reset_state: bool = False,
+    ) -> None:
+        """Initialize a `Lookahead` gradient transformation wrapper.
+
+        Args:
+            fast_optimizer: Inner optimizer taking fast steps.
+            sync_period: Number of fast steps between slow parameter synchronizations (`>= 1`).
+            slow_step_size: Step size for the slow parameter interpolation in `[0, 1]`.
+            reset_state: Whether to reset `fast_optimizer` state after each synchronization.
+        """
+        tx = lookahead(
+            fast_optimizer=fast_optimizer,
+            sync_period=sync_period,
+            slow_step_size=slow_step_size,
+            reset_state=reset_state,
+        )
+        super().__init__(init=tx.init, update=tx.update)
 
 
 class MultiSteps:
@@ -909,8 +968,12 @@ class MultiSteps:
             TypeError: If `state` is not a `MultiStepsState`.
         """
         if not isinstance(state, MultiStepsState):
-            raise TypeError(
-                f"Expected MultiStepsState in has_updated, got {type(state)!r}."
+            raise_optax_domain_error(
+                OptStateTypeDomainFault(
+                    expected_state="MultiStepsState",
+                    actual_type=repr(type(state)),
+                    transform_name="has_updated",
+                )
             )
         mini = int(state.mini_step.item())
         g_step = int(state.gradient_step.item())
@@ -928,6 +991,7 @@ class MultiSteps:
 
 
 __all__ = [
+    "Lookahead",
     "LookaheadParams",
     "LookaheadState",
     "MaskedNode",

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
+from zero_optax._algebra.errors import (
+    OptStateTypeDomainFault,
+    raise_optax_domain_error,
+)
 from zero_optax._tree import asarray
 from zero_optax._types import Params, ScalarOrSchedule, Updates
 from zero_optax.base import (
@@ -11,10 +15,12 @@ from zero_optax.base import (
     OptState,
     ScaleByScheduleState,
 )
+from zero_optax.combine import chain
 from zero_optax.transform import (
     ScaleByRssState,
     scale_by_learning_rate,
     scale_by_rss,
+    trace,
 )
 
 
@@ -81,7 +87,13 @@ def adagrad(
             TypeError: If `state` is not an `AdagradState`.
         """
         if not isinstance(state, AdagradState):
-            raise TypeError(f"Expected AdagradState in adagrad, got {type(state)!r}.")
+            raise_optax_domain_error(
+                OptStateTypeDomainFault(
+                    expected_state="AdagradState",
+                    actual_type=repr(type(state)),
+                    transform_name="adagrad",
+                )
+            )
         rss_updates, next_rss = rss_tx.update(updates, state.rss_state, params)
         new_updates, _ = lr_tx.update(rss_updates, state.scale_state, params)
         return new_updates, AdagradState(
@@ -92,7 +104,32 @@ def adagrad(
     return GradientTransformation(init_fn, update_fn)
 
 
+def nadagrad(
+    learning_rate: ScalarOrSchedule,
+    initial_accumulator_value: float = 0.1,
+    eps: float = 1e-7,
+    momentum: float = 0.9,
+) -> GradientTransformation[tuple[OptState, ...]]:
+    """Create the Nesterov-accelerated Adagrad (`nadagrad`) optimizer.
+
+    Args:
+        learning_rate: Global scaling factor or schedule callable.
+        initial_accumulator_value: Starting value for the sum-of-squares accumulator.
+        eps: Small constant added inside the square root for numerical stability.
+        momentum: Exponential decay rate for Nesterov momentum accumulation.
+
+    Returns:
+        A `GradientTransformation` implementing Nesterov-accelerated Adagrad.
+    """
+    return chain(
+        scale_by_rss(initial_accumulator_value=initial_accumulator_value, eps=eps),
+        trace(decay=momentum, nesterov=True),
+        scale_by_learning_rate(learning_rate),
+    )
+
+
 __all__ = [
     "AdagradState",
     "adagrad",
+    "nadagrad",
 ]

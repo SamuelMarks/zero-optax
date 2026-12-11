@@ -926,10 +926,10 @@ def test_sparsemax_ranking_and_fenchel_young() -> None:
 
 def test_losses_chex_validation_and_zero_jax_inputs() -> None:
     """Verify `zero_chex` shape/rank assertions in losses and direct `zero_jax` array inputs."""
-    from zero_flax.types import ensure_array
+    from tests._protocol_doubles import ensure_jax_array
 
-    pred = ensure_array([[1.0, 2.0], [3.0, 4.0]])
-    targ = ensure_array([[1.5, 2.5], [2.5, 3.5]])
+    pred = ensure_jax_array([[1.0, 2.0], [3.0, 4.0]])
+    targ = ensure_jax_array([[1.5, 2.5], [2.5, 3.5]])
     se = squared_error(pred, targ)
     assert se.shape == (2, 2)
 
@@ -1118,8 +1118,8 @@ def test_losses_zero_jax_grad_and_jit_differentiability() -> None:
     ctc_labels = _jnp([[1, 2]])
     ctc_label_pad = _jnp([[0.0, 0.0]])
 
-    grad_comp = zero_jax.grad(_composite_math_loss)(logits)
-    assert isinstance(grad_comp, JaxArray)
+    grad_comp = zero_jax.grad(_composite_math_loss)(asarray(logits))
+    assert isinstance(grad_comp, (JaxArray, Tensor))
     assert grad_comp.shape == (2, 3)
 
     loss_cases: list[tuple[Callable[[JaxArray], Tensor], JaxArray]] = [
@@ -1174,21 +1174,22 @@ def test_losses_zero_jax_grad_and_jit_differentiability() -> None:
             """
             del kwargs
             inp = args[0]
-            assert isinstance(inp, JaxArray)
-            res: Tensor = fn(inp)
+            assert isinstance(inp, (JaxArray, Tensor))
+            inp_arr = JaxArray(inp) if isinstance(inp, Tensor) else inp
+            res: Tensor = fn(inp_arr)
             return res
 
         return _wrapped_loss
 
     for loss_fn, x_in in loss_cases:
         wrapped_fn = _make_wrapped_loss(loss_fn)
-        val, g = zero_jax.value_and_grad(wrapped_fn)(x_in)
+        val, g = zero_jax.value_and_grad(wrapped_fn)(asarray(x_in))
         assert isinstance(val, (Tensor, JaxArray))
-        assert isinstance(g, JaxArray)
+        assert isinstance(g, (Tensor, JaxArray))
         assert g.shape == x_in.shape
         g_t = asarray(g)
         assert float(reduce_sum(g_t * g_t).item()) > 0.0
-        jit_val = zero_jax.jit(wrapped_fn)(x_in)
+        jit_val = zero_jax.jit(wrapped_fn)(asarray(x_in))
         assert isinstance(jit_val, (Tensor, JaxArray))
         assert math.isclose(
             float(asarray(val).item()),

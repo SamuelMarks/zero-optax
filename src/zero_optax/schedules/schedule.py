@@ -4,20 +4,11 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass
-from typing import Protocol, Union, runtime_checkable
+from typing import Protocol, TypeAlias, TypeGuard, Union, runtime_checkable
 
-from typing_extensions import ParamSpec, TypeGuard
-from zero_flax.nnx.filterlib import Filter
-from zero_grain import (
-    BatchOperation,
-    DataLoader,
-    IndexSampler,
-    Sampler,
-    SequentialSampler,
-)
-from zero_grain._types import ElementTree
+from typing_extensions import ParamSpec
 
 from zero_optax._tree import (
     _coerce_pytree_child,
@@ -31,8 +22,12 @@ from zero_optax._tree import (
 )
 from zero_optax._types import (
     ArrayLikeProtocol,
+    BatchOperationProtocol,
+    DataLoaderProtocol,
     DTypeLike,
+    FilterPredicateProtocol,
     MaskOrFn,
+    NumRecordsSamplerProtocol,
     Params,
     PyTree,
     ScalarOrSchedule,
@@ -40,6 +35,7 @@ from zero_optax._types import (
     Tensor,
     ToListArrayProtocol,
     Updates,
+    is_filter_spec_object,
 )
 from zero_optax.base import (
     EmptyState,
@@ -956,7 +952,11 @@ def _resolve_hyperparams_and_states(
             next_st = val.update(cur_st) if prev_states is not None else cur_st
             next_states[name] = next_st
             resolved[name] = _format_hparam_value(raw_val, hyperparam_dtype)
-        elif callable(val) and not isinstance(val, (Filter, type)):
+        elif (
+            callable(val)
+            and not isinstance(val, (FilterPredicateProtocol, type))
+            and not is_filter_spec_object(val)
+        ):
             raw_sched = val(count)
             if isinstance(raw_sched, (int, float, Tensor)):
                 resolved[name] = _format_hparam_value(raw_sched, hyperparam_dtype)
@@ -1234,9 +1234,10 @@ def inject_stateful_hyperparams(
     return wrapped_factory
 
 
-GrainDatasetOrSampler = Union[
-    DataLoader[ElementTree],
-    Sampler,
+GrainDatasetOrSampler: TypeAlias = Union[
+    DataLoaderProtocol,
+    NumRecordsSamplerProtocol,
+    Sized,
     Sequence[int],
 ]
 
@@ -1245,21 +1246,21 @@ def steps_per_epoch_from_grain(
     dataset_or_sampler: GrainDatasetOrSampler,
     batch_size: int | None = None,
 ) -> int:
-    """Compute `steps_per_epoch = len(sampler) // batch_size` from a `zero_grain` DataLoader or Sampler.
+    """Compute `steps_per_epoch = len(sampler) // batch_size` from a DataLoader or Sampler.
 
     Args:
-        dataset_or_sampler: `zero_grain.DataLoader`, `zero_grain.Sampler`, or index sequence.
-        batch_size: Optional explicit batch size. When omitted and `dataset_or_sampler` is a
-            `DataLoader`, inspects `dataset_or_sampler.operations` for a `BatchOperation`.
+        dataset_or_sampler: Structural `DataLoaderProtocol`, `NumRecordsSamplerProtocol`, or sized index sequence.
+        batch_size: Optional explicit batch size. When omitted and `dataset_or_sampler` satisfies
+            `DataLoaderProtocol`, inspects `dataset_or_sampler.operations` for a `BatchOperationProtocol`.
 
     Returns:
         Positive integer number of optimization steps per epoch.
     """
-    if isinstance(dataset_or_sampler, DataLoader):
+    if isinstance(dataset_or_sampler, DataLoaderProtocol):
         resolved_batch = batch_size
         if resolved_batch is None:
             for op in dataset_or_sampler.operations:
-                if isinstance(op, BatchOperation):
+                if isinstance(op, BatchOperationProtocol):
                     resolved_batch = op.batch_size
                     break
         eff_batch = max(1, resolved_batch if resolved_batch is not None else 1)
@@ -1268,7 +1269,7 @@ def steps_per_epoch_from_grain(
             sampler_len = len(dataset_or_sampler.data_source)
         return max(1, sampler_len // eff_batch)
     eff_batch = max(1, batch_size if batch_size is not None else 1)
-    if isinstance(dataset_or_sampler, (IndexSampler, SequentialSampler)):
+    if isinstance(dataset_or_sampler, NumRecordsSamplerProtocol):
         total_records = dataset_or_sampler.num_records
     else:
         total_records = len(dataset_or_sampler)

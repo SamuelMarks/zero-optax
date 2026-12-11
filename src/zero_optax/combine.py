@@ -3,29 +3,46 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import NamedTuple, Union
+from typing import NamedTuple, TypeAlias, TypeGuard, Union
 
-from typing_extensions import TypeGuard
-from zero_flax.nnx.filterlib import Filter, to_predicate
-from zero_flax.nnx.variables import VariableBase
+from ml_switcheroo_ir import Monoid
+from typing_extensions import TypeIs
 
+from zero_optax._algebra.errors import (
+    HyperparameterDomainFault,
+    OptStateTypeDomainFault,
+    PyTreeStructureDomainFault,
+    raise_optax_domain_error,
+)
+from zero_optax._algebra.witnesses import build_transformation_monoid
 from zero_optax._tree import (
     _coerce_pytree_child,
     evaluate_filter_mask_tree,
 )
 from zero_optax._types import (
+    ArrayLikeProtocol,
     CustomMappingPyTreeProtocol,
+    FilterPredicateProtocol,
+    FilterSpec,
+    JaxArray,
     MappableDataclassProtocol,
     MaskTree,
     Params,
     PyTree,
+    ShapeDtypeProtocol,
+    Tensor,
+    ToListArrayProtocol,
     Updates,
+    VariableLeafProtocol,
+    is_filter_spec_object,
+    to_filter_predicate,
 )
 from zero_optax.base import (
     ExtraArgValue,
     GradientTransformation,
     GradientTransformationExtraArgs,
     OptState,
+    identity,
 )
 from zero_optax.wrappers import MaskedState, masked
 
@@ -85,8 +102,11 @@ def chain(
             ValueError: If `state` is not a tuple or list of states matching `args`.
         """
         if not isinstance(state, (tuple, list)) or len(state) != len(args):
-            raise ValueError(
-                f"Chain state length mismatch: expected {len(args)} states, got {state!r}."
+            raise_optax_domain_error(
+                PyTreeStructureDomainFault(
+                    context="chain",
+                    detail=f"Chain state length mismatch: expected {len(args)} states, got {state!r}.",
+                )
             )
         new_states: list[OptState] = []
         current_updates = updates
@@ -124,8 +144,12 @@ def named_chain(
     """
     names = [name for name, _ in args]
     if len(names) != len(set(names)):
-        raise ValueError(
-            f"Named transformations must have unique names, but got {names}."
+        raise_optax_domain_error(
+            HyperparameterDomainFault(
+                param_name="args",
+                actual_repr=repr(names),
+                constraint=f"Named transformations must have unique names, but got {names}.",
+            )
         )
 
     def init_fn(params: Params) -> dict[str, OptState]:
@@ -160,8 +184,12 @@ def named_chain(
             TypeError: If `state` is not a `Mapping`.
         """
         if not isinstance(state, Mapping):
-            raise TypeError(
-                f"Expected mapping state in named_chain, got {type(state)!r}."
+            raise_optax_domain_error(
+                OptStateTypeDomainFault(
+                    expected_state="mapping state",
+                    actual_type=repr(type(state)),
+                    transform_name="named_chain",
+                )
             )
         new_state: dict[str, OptState] = {}
         current_updates = updates
@@ -179,16 +207,16 @@ def named_chain(
     return GradientTransformationExtraArgs(init_fn, update_fn)
 
 
-LabelTree = Union[
+LabelTree: TypeAlias = Union[
     PyTree,
     str,
-    Filter,
-    type[VariableBase],
+    FilterPredicateProtocol,
+    type[VariableLeafProtocol],
     Sequence["LabelTree"],
     Mapping[str, "LabelTree"],
-    Mapping[Hashable, Union[Filter, type[VariableBase], str]],
+    Mapping[Hashable, Union[FilterPredicateProtocol, type[VariableLeafProtocol], str]],
 ]
-PartitionLabelsArg = Union[
+PartitionLabelsArg: TypeAlias = Union[
     LabelTree,
     Callable[[Params], LabelTree],
 ]
@@ -196,18 +224,20 @@ PartitionLabelsArg = Union[
 
 def _is_label_filter_spec(
     obj: PartitionLabelsArg | Hashable,
-) -> TypeGuard[Filter | type[VariableBase]]:
-    """Check whether `obj` is a `zero_flax.nnx.Filter` instance or `VariableBase` subclass.
+) -> TypeGuard[FilterSpec]:
+    """Check whether `obj` is a structural `FilterPredicateProtocol` or variable leaf class.
 
     Args:
         obj: Candidate label or filter specification.
 
     Returns:
-        True if `obj` is a `Filter` or `VariableBase` subclass.
+        True if `obj` is a `FilterPredicateProtocol` or variable leaf class.
     """
-    return isinstance(obj, Filter) or (
-        isinstance(obj, type) and issubclass(obj, VariableBase)
-    )
+    if not isinstance(obj, type) and isinstance(obj, FilterPredicateProtocol):
+        return True
+    if isinstance(obj, type):
+        return is_filter_spec_object(obj)
+    return False
 
 
 def _build_label_mask(
@@ -229,14 +259,23 @@ def _build_label_mask(
         return {
             fname: _build_label_mask(_coerce_pytree_child(fval), target_label)
             for fname, fval in zip(
-                labels.__chex_mappable_fields__(),
-                labels.__chex_field_values__(),
+                labels.chex_mappable_fields(),
+                labels.chex_field_values(),
             )
         }
     if isinstance(labels, Mapping):
         return {
             str(k): _build_label_mask(labels_v, target_label)
             for k, labels_v in labels.items()
+        }
+    if isinstance(labels, CustomMappingPyTreeProtocol):
+        return {
+            str(k): _build_label_mask(
+                raw_v if isinstance(raw_v, str) else _coerce_pytree_child(raw_v),
+                target_label,
+            )
+            for k in labels
+            for raw_v in (labels[k],)
         }
     if isinstance(labels, tuple):
         return tuple(_build_label_mask(item, target_label) for item in labels)
@@ -246,15 +285,15 @@ def _build_label_mask(
 
 
 def _resolve_filter_label_map_on_params(
-    filter_map: Mapping[Hashable, Filter | type[VariableBase]],
+    filter_map: Mapping[Hashable, FilterSpec],
     fallback_label: Hashable | None,
     params: Params,
     prefix: tuple[str, ...] = (),
 ) -> MaskTree | LabelTree:
-    """Assign each leaf in `params` to the first matching `Filter` key in `filter_map`.
+    """Assign each leaf in `params` to the first matching `FilterSpec` key in `filter_map`.
 
     Args:
-        filter_map: Ordered mapping from partition label to `Filter` or `VariableBase` type.
+        filter_map: Ordered mapping from partition label to structural `FilterSpec`.
         fallback_label: Optional fallback label when no predicate matches a leaf.
         params: Target parameters PyTree.
         prefix: Current tuple of string path segments from the root.
@@ -271,8 +310,8 @@ def _resolve_filter_label_map_on_params(
                 (*prefix, fname),
             )
             for fname, fval in zip(
-                params.__chex_mappable_fields__(),
-                params.__chex_field_values__(),
+                params.chex_mappable_fields(),
+                params.chex_field_values(),
             )
         }
     if isinstance(params, (Mapping, CustomMappingPyTreeProtocol)):
@@ -300,10 +339,24 @@ def _resolve_filter_label_map_on_params(
             for idx, item in enumerate(params)
         ]
     for label_key, f_spec in filter_map.items():
-        pred = to_predicate(f_spec)
+        pred = to_filter_predicate(f_spec)
         matched = (
             bool(pred(prefix, params))
-            if isinstance(params, VariableBase)
+            if isinstance(
+                params,
+                (
+                    VariableLeafProtocol,
+                    JaxArray,
+                    Tensor,
+                    ArrayLikeProtocol,
+                    ToListArrayProtocol,
+                    ShapeDtypeProtocol,
+                    int,
+                    float,
+                    bool,
+                    type(None),
+                ),
+            )
             else bool(pred(prefix, None))
         )
         if matched:
@@ -311,15 +364,31 @@ def _resolve_filter_label_map_on_params(
     return str(fallback_label) if fallback_label is not None else ""
 
 
+def _is_partition_labels_fn(
+    candidate: PartitionLabelsArg,
+) -> TypeIs[Callable[[Params], LabelTree]]:
+    """Check whether `candidate` is a 1-arg `(Params) -> LabelTree` callable rather than a `FilterSpec`.
+
+    Args:
+        candidate: Candidate partition labels specification.
+
+    Returns:
+        True if `candidate` is callable and not a `FilterPredicateProtocol` or variable class.
+    """
+    if _is_label_filter_spec(candidate):
+        return False
+    return callable(candidate)
+
+
 def _resolve_labels_for_params(
     param_labels: PartitionLabelsArg,
     params: Params,
     transforms_keys: Sequence[Hashable],
 ) -> LabelTree:
-    """Resolve `param_labels` (including `zero_flax.nnx.Filter` specs) against `params`.
+    """Resolve `param_labels` (including structural `FilterSpec` predicates) against `params`.
 
     Args:
-        param_labels: Label tree, `Filter` predicate, mapping of `{label: Filter}`,
+        param_labels: Label tree, `FilterSpec` predicate, mapping of `{label: FilterSpec}`,
             or callable `param_labels(params) -> LabelTree`.
         params: Target parameters PyTree.
         transforms_keys: Ordered sequence of keys from `transforms`.
@@ -327,10 +396,10 @@ def _resolve_labels_for_params(
     Returns:
         Resolved `LabelTree` matching `params`.
     """
-    if isinstance(param_labels, (Filter, type)):
+    if _is_label_filter_spec(param_labels):
         return evaluate_filter_mask_tree(param_labels, params)
     if isinstance(param_labels, Mapping):
-        filter_entries: dict[Hashable, Filter | type[VariableBase]] = {}
+        filter_entries: dict[Hashable, FilterSpec] = {}
         fallback_key: Hashable | None = None
         for k, v in param_labels.items():
             if _is_label_filter_spec(v):
@@ -343,9 +412,9 @@ def _resolve_labels_for_params(
             return _resolve_filter_label_map_on_params(
                 filter_entries, fallback_key, params
             )
-    if callable(param_labels):
+    if _is_partition_labels_fn(param_labels):
         resolved = param_labels(params)
-        if isinstance(resolved, (Filter, type)):
+        if _is_label_filter_spec(resolved):
             return evaluate_filter_mask_tree(resolved, params)
         return resolved
     return param_labels
@@ -448,8 +517,12 @@ def partition(
             TypeError: If `state` is not a `PartitionState`.
         """
         if not isinstance(state, PartitionState):
-            raise TypeError(
-                f"Expected PartitionState in partition, got {type(state)!r}."
+            raise_optax_domain_error(
+                OptStateTypeDomainFault(
+                    expected_state="PartitionState",
+                    actual_type=repr(type(state)),
+                    transform_name="partition",
+                )
             )
         new_inner: dict[str, MaskedState] = {}
         current_updates = updates
@@ -468,7 +541,20 @@ def partition(
 
 multi_transform = partition
 
+ComposableGradientTransformation: TypeAlias = Union[
+    GradientTransformation[OptState],
+    GradientTransformationExtraArgs[OptState],
+]
+
+GRADIENT_TRANSFORMATION_MONOID: Monoid[ComposableGradientTransformation] = (
+    build_transformation_monoid(
+        empty_tx=identity,
+        chain_tx=lambda lhs, rhs: chain(lhs, rhs),
+    )
+)
+
 __all__ = [
+    "GRADIENT_TRANSFORMATION_MONOID",
     "LabelTree",
     "PartitionState",
     "chain",

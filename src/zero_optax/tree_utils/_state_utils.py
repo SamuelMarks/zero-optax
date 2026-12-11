@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol, Union, runtime_checkable
+from typing import Protocol, TypeGuard, Union, runtime_checkable
 
-from typing_extensions import TypeGuard
-from zero_jax.tree_util import DictKey, FlattenedIndexKey, GetAttrKey, SequenceKey
-
+from zero_optax._algebra.errors import (
+    PyTreeStructureDomainFault,
+    StateLookupKeyDomainFault,
+    raise_optax_domain_error,
+)
 from zero_optax._tree import (
     _coerce_pytree_child,
     _rebuild_mapping,
@@ -17,6 +19,7 @@ from zero_optax._tree import (
     asarray,
     reshape,
 )
+from zero_optax._types import AttrKeyEntry as GetAttrKey
 from zero_optax._types import (
     CustomMappingPyTreeProtocol,
     MappableDataclassProtocol,
@@ -26,6 +29,9 @@ from zero_optax._types import (
     Tensor,
     VariableLeafProtocol,
 )
+from zero_optax._types import DictKeyEntry as DictKey
+from zero_optax._types import FlattenedIndexKeyEntry as FlattenedIndexKey
+from zero_optax._types import SequenceKeyEntry as SequenceKey
 from zero_optax.base import OptState
 
 
@@ -236,7 +242,12 @@ def tree_get(
     """
     found = tree_get_all_with_path(tree, key, filtering=filtering)
     if len(found) > 1:
-        raise KeyError(f"Found multiple values for '{key}' in {tree}.")
+        raise_optax_domain_error(
+            StateLookupKeyDomainFault(
+                key=key,
+                reason=f"Found multiple values for '{key}' in {tree}.",
+            )
+        )
     if not found:
         return default
     return found[0][1]
@@ -336,10 +347,18 @@ def tree_set(
         found = tree_get_all_with_path(tree, key, filtering=filtering)
         if not found:
             if filtering is not None:
-                raise KeyError(
-                    f"Found no values matching '{key}' given the filtering operation in {tree}"
+                raise_optax_domain_error(
+                    StateLookupKeyDomainFault(
+                        key=key,
+                        reason=f"Found no values matching '{key}' given the filtering operation in {tree}",
+                    )
                 )
-            raise KeyError(f"Found no values matching '{key}' in {tree}")
+            raise_optax_domain_error(
+                StateLookupKeyDomainFault(
+                    key=key,
+                    reason=f"Found no values matching '{key}' in {tree}",
+                )
+            )
     return _replace_in_tree(tree, (), filtering, kwargs)
 
 
@@ -370,7 +389,12 @@ def _call_param_fn(
         return fn(primary, rest[0], rest[1])
     if _is_pmap4(fn, n_extra):
         return fn(primary, rest[0], rest[1], rest[2])
-    raise ValueError(f"tree_map_params supports up to 3 extra trees, got {n_extra}.")
+    raise_optax_domain_error(
+        PyTreeStructureDomainFault(
+            context="tree_map_params",
+            detail=f"tree_map_params supports up to 3 extra trees, got {n_extra}.",
+        )
+    )
 
 
 def _map_with_is_leaf(
@@ -394,11 +418,11 @@ def _map_with_is_leaf(
         return _call_param_fn(fn, primary, rest)
     if isinstance(primary, MappableDataclassProtocol):
         dc_out: dict[str, PyTree] = {}
-        fields = primary.__chex_mappable_fields__()
-        vals = [_coerce_pytree_child(v) for v in primary.__chex_field_values__()]
+        fields = primary.chex_mappable_fields()
+        vals = [_coerce_pytree_child(v) for v in primary.chex_field_values()]
         for idx, (fname, fval) in enumerate(zip(fields, vals)):
             sub_rest_dc: list[PyTree] = [
-                _coerce_pytree_child(r.__chex_field_values__()[idx])
+                _coerce_pytree_child(r.chex_field_values()[idx])
                 if isinstance(r, MappableDataclassProtocol)
                 else r
                 for r in rest

@@ -5,6 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from zero_optax._algebra.errors import (
+    MissingParamsDomainFault,
+    OptStateTypeDomainFault,
+    raise_optax_boundary,
+    raise_optax_domain_error,
+)
+from zero_optax._algebra.identifiers import validate_positive_steps
 from zero_optax._linesearch import (
     ScaleByZoomLinesearchState,
     scale_by_zoom_linesearch,
@@ -133,8 +140,13 @@ def scale_by_lbfgs(
     Raises:
         ValueError: If `memory_size < 1`.
     """
-    if memory_size < 1:
-        raise ValueError("memory_size must be >= 1.")
+    raise_optax_boundary(
+        validate_positive_steps(
+            memory_size,
+            param_name="memory_size",
+            message="memory_size must be >= 1.",
+        )
+    )
 
     def init_fn(params: Params) -> ScaleByLBFGSState:
         """Initialize `ScaleByLBFGSState` with empty history buffers.
@@ -174,10 +186,19 @@ def scale_by_lbfgs(
             ValueError: If `params` is None.
         """
         if params is None:
-            raise ValueError("`params` must be provided to `scale_by_lbfgs` update.")
+            raise_optax_domain_error(
+                MissingParamsDomainFault(
+                    transform_name="scale_by_lbfgs",
+                    detail="`params` must be provided to `scale_by_lbfgs` update.",
+                )
+            )
         if not isinstance(state, ScaleByLBFGSState):
-            raise TypeError(
-                f"Expected ScaleByLBFGSState in scale_by_lbfgs, got {type(state)!r}."
+            raise_optax_domain_error(
+                OptStateTypeDomainFault(
+                    expected_state="ScaleByLBFGSState",
+                    actual_type=repr(type(state)),
+                    transform_name="scale_by_lbfgs",
+                )
             )
         step = int(state.count.item())
         s_mem = list(state.diff_params_memory)

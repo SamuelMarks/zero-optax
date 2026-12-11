@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero_optax"
-version = "0.2.8"
+version = "0.2.9"
 description = "A clean implementation of optax API"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0 OR MIT" }
@@ -13,12 +13,18 @@ dynamic = ["dependencies"]
 
 [project.optional-dependencies]
 test = [
-    "pytest",
-    "pytest-cov",
-    "mypy",
-    "ruff",
-    "interrogate",
-    "build",
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+    "mypy>=1.8.0",
+    "ruff>=0.4.0",
+    "interrogate>=1.7.0",
+    "build>=1.0.0",
+    "hatchling>=1.0.0",
+    "hatch-requirements-txt>=0.4.0",
+    "pydantic>=2.0",
+    "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl",
+]
+reference = [
     "chex",
     "jax",
     "jaxlib",
@@ -36,19 +42,13 @@ files = ["requirements.txt"]
 [tool.pytest.ini_options]
 pythonpath = [
     "src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
-    "../ml-ecosystem-snapshots/src",
     "../zero-jax/src",
     "../zero-chex/src",
-    "../zero-flax/src",
-    "../zero-orbax/src",
-    "../zero-grain/src",
 ]
-addopts = "--cov=zero_optax --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100"
+addopts = "--cov=src/zero_optax --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100"
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ANN", "D", "RUF"]
@@ -61,14 +61,8 @@ convention = "google"
 python_version = "3.10"
 mypy_path = [
     "src",
-    "../ml-switcheroo-ir/src",
-    "../ml-switcheroo-compiler/src",
-    "../ml-ecosystem-snapshots/src",
     "../zero-jax/src",
     "../zero-chex/src",
-    "../zero-flax/src",
-    "../zero-orbax/src",
-    "../zero-grain/src",
 ]
 strict = true
 follow_imports = "silent"
@@ -85,6 +79,30 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 no_implicit_optional = true
 
+[[tool.mypy.overrides]]
+module = [
+    "ml_switcheroo_ir",
+    "ml_switcheroo_ir.*",
+    "ml_switcheroo_compiler",
+    "ml_switcheroo_compiler.*",
+    "ml_ecosystem_snapshots",
+    "ml_ecosystem_snapshots.*",
+    "zero_jax",
+    "zero_jax.*",
+    "zero_chex",
+    "zero_chex.*",
+    "pydantic",
+    "pydantic.*",
+    "pytest",
+    "pytest.*",
+    "_pytest",
+    "_pytest.*",
+]
+follow_imports = "silent"
+ignore_missing_imports = true
+disallow_any_explicit = false
+disallow_any_decorated = false
+
 [tool.coverage.run]
 branch = true
 source = ["src/zero_optax", "scripts"]
@@ -95,7 +113,6 @@ fail_under = 100
 show_missing = true
 exclude_lines = [
     "if __name__ == .__main__.:",
-    "if TYPE_CHECKING:",
     '^\s*\.\.\.\s*$',
 ]
 

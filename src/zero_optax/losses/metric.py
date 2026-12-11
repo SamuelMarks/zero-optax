@@ -7,6 +7,7 @@ from zero_optax._tree import (
     abs_tensor,
     arange,
     asarray,
+    concrete_shape,
     expand_dims,
     logsumexp,
     maximum,
@@ -81,13 +82,15 @@ def ntxent(
     """
     emb = asarray(embeddings)
     lbl = asarray(labels)
-    if lbl.shape[0] != emb.shape[0]:
+    emb_shape = concrete_shape(emb)
+    lbl_shape = concrete_shape(lbl)
+    if lbl_shape[0] != emb_shape[0]:
         raise ValueError(
             "Labels and embeddings must have the same leading dimension, found "
-            f"{lbl.shape[0]} for labels and {emb.shape[0]} for embeddings."
+            f"{lbl_shape[0]} for labels and {emb_shape[0]} for embeddings."
         )
-    batch_size = emb.shape[0]
-    feat_dim = emb.shape[1] if emb.ndim > 1 else 1
+    batch_size = emb_shape[0]
+    feat_dim = emb_shape[1] if emb.ndim > 1 else 1
     emb_2d = reshape(emb, (batch_size, feat_dim))
     lbl_1d = reshape(lbl, (batch_size,))
     temp_t = asarray(temperature)

@@ -86,7 +86,7 @@ The computational heart. Implements:
 * **`zero-chex`**: Typing and shape assertions (deeply integrated with `zero-optax` and `zero-jax`).
 * **`zero-grain`**: Deterministic data loading and transformations.
 * **`zero-orbax`**: Checkpoint loading (`.msgpack`/`tensorstore`) for PyTrees.
-* **`zero-optax`**: Provides standard optimization schedules and gradient transformations matching Google's `optax`.
+* **`zero-optax`**: Provides standard optimization schedules, gradient transformations, and losses matching Google DeepMind's `optax` (`v0.2.9`, verified via `ml-ecosystem-snapshots` `v0.0.9`). Depends strictly on `ml-switcheroo-ir` (`v0.0.9`), `ml-switcheroo-compiler` (`v0.0.4`), `zero-jax`, and `zero-chex`, using an internal Haskell-inspired algebraic spine (`ZeroOptaxDomainError`, `NewType` smart constructors, `FrontendDialectContract`, `GRADIENT_TRANSFORMATION_MONOID`, `ProvenGraph`) and structural `@runtime_checkable` `Protocol`s to interoperate acyclically with downstream `zero-flax`, `zero-orbax`, and `zero-grain`.
 * **`zero-flax`**: Builds upon `zero-jax` to provide Neural Network layers (`Dense`, `Conv`, `Attention`) and `nnx` state functionalization.
 * **`zero-pytorch`, `zero-keras`, `zero-tensorflow`, `zero-mlx`**: Mimic eager, object-oriented, and stateful semantics. They dynamically lift mutable states (like `nn.Parameter` or `tf.Variable`) into purely functional graph inputs/outputs via the compiler's internal `lift_state` pass.
 

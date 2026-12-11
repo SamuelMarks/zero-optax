@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from zero_optax._tree import (
     asarray,
+    concrete_shape,
     expand_dims,
     maximum,
     minimum,
@@ -167,8 +168,9 @@ def scale_by_factored_rms(
             if p is None:
                 return None
             p_t = asarray(p)
-            if _should_factor(p_t.shape):
-                return zeros(p_t.shape[:-1], dtype=p_t.dtype)
+            p_shape = concrete_shape(p_t)
+            if _should_factor(p_shape):
+                return zeros(p_shape[:-1], dtype=p_t.dtype)
             return zeros((1,), dtype=p_t.dtype)
 
         def _init_col(p: TensorLeaf) -> TensorLeaf:
@@ -183,8 +185,9 @@ def scale_by_factored_rms(
             if p is None:
                 return None
             p_t = asarray(p)
-            if _should_factor(p_t.shape):
-                return zeros((*p_t.shape[:-2], p_t.shape[-1]), dtype=p_t.dtype)
+            p_shape = concrete_shape(p_t)
+            if _should_factor(p_shape):
+                return zeros((*p_shape[:-2], p_shape[-1]), dtype=p_t.dtype)
             return zeros((1,), dtype=p_t.dtype)
 
         def _init_v(p: TensorLeaf) -> TensorLeaf:
@@ -199,7 +202,7 @@ def scale_by_factored_rms(
             if p is None:
                 return None
             p_t = asarray(p)
-            if _should_factor(p_t.shape):
+            if _should_factor(concrete_shape(p_t)):
                 return zeros((1,), dtype=p_t.dtype)
             return zeros_like(p_t)
 
@@ -250,7 +253,7 @@ def scale_by_factored_rms(
             if vr is None or g is None:
                 return vr
             g_t = asarray(g)
-            if not _should_factor(g_t.shape):
+            if not _should_factor(concrete_shape(g_t)):
                 return asarray(vr)
             g2 = g_t * g_t + epsilon
             row_mean = reduce_mean(g2, axis=-1, keepdims=False)
@@ -269,7 +272,7 @@ def scale_by_factored_rms(
             if vc is None or g is None:
                 return vc
             g_t = asarray(g)
-            if not _should_factor(g_t.shape):
+            if not _should_factor(concrete_shape(g_t)):
                 return asarray(vc)
             g2 = g_t * g_t + epsilon
             col_mean = reduce_mean(g2, axis=-2, keepdims=False)
@@ -288,7 +291,7 @@ def scale_by_factored_rms(
             if v_leaf is None or g is None:
                 return v_leaf
             g_t = asarray(g)
-            if _should_factor(g_t.shape):
+            if _should_factor(concrete_shape(g_t)):
                 return asarray(v_leaf)
             g2 = g_t * g_t + epsilon
             return asarray(decay_t * asarray(v_leaf) + (1.0 - decay_t) * g2)
@@ -313,7 +316,7 @@ def scale_by_factored_rms(
             if g is None or vr_new is None or vc_new is None or v_new is None:
                 return g
             g_t = asarray(g)
-            if _should_factor(g_t.shape):
+            if _should_factor(concrete_shape(g_t)):
                 vr_t = asarray(vr_new)
                 vc_t = asarray(vc_new)
                 row_factor = expand_dims(vr_t, -1)

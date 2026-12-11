@@ -7,6 +7,7 @@ from zero_optax._tree import (
     abs_tensor,
     arange,
     asarray,
+    concrete_shape,
     exp,
     expand_dims,
     log1p,
@@ -123,8 +124,8 @@ def ctc_loss_with_forward_probs(
     label_pad_t = asarray(label_paddings)
     log_eps_t = asarray(log_epsilon)
 
-    batch_size, max_time, _ = logits_t.shape
-    _, max_label_len = labels_t.shape
+    batch_size, max_time, _ = concrete_shape(logits_t)
+    _, max_label_len = concrete_shape(labels_t)
 
     log_probs = log_softmax(logits_t, axis=-1)
 

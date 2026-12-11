@@ -141,6 +141,9 @@ These are complex transformations that interact directly with the optimizer stat
   - [x] `lamb`: Implement LAMB optimizer.
   - [x] `lars`: Implement LARS optimizer.
   - [x] `lion`: Implement Lion optimizer.
+  - [x] `nadagrad`: Implement Nesterov-accelerated Adagrad optimizer.
+  - [x] `nadam`: Implement NAdam optimizer.
+  - [x] `nadamw`: Implement NAdamW optimizer.
   - [x] `novograd`: Implement NovoGrad optimizer.
   - [x] `rmsprop`: Implement RMSProp optimizer.
   - [x] `sgd`: Implement SGD optimizer.

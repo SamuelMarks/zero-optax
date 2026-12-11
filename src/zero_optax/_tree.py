@@ -3,34 +3,39 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Union
+from typing import TypeGuard, Union
 
 from ml_switcheroo_compiler import ops
 from ml_switcheroo_compiler.core.dtype import DType
-from ml_switcheroo_compiler.core.tensor import Tensor, as_tensor_obj
+from ml_switcheroo_compiler.core.tensor import Tensor, ensure_tensor
 from ml_switcheroo_compiler.ops.base import emit_ir_node
 from ml_switcheroo_compiler.ops.shape import indexing
 from ml_switcheroo_compiler.ops.shape import reshape as shape_reshape
+from ml_switcheroo_compiler.ops.unary.special import Cast as CastDTypeOp
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
+from ml_switcheroo_compiler.transforms.autodiff import (
+    _VJP_REGISTRY,
+    UnconnectedGradients,
+)
 from ml_switcheroo_compiler.transforms.autodiff_rules.autodiff_provider import (
     get_vjp_from_data,
 )
 from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
-    UnconnectedGradients,
+    register_differentiable_op_witness,
 )
-from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import _VJP_REGISTRY
-from ml_switcheroo_ir import LogicalGraph, LogicalNode
-from typing_extensions import TypeGuard
-from zero_flax.nnx.filterlib import Filter, to_predicate
-from zero_flax.nnx.variables import Variable, VariableBase
-from zero_jax import lax
-from zero_jax import tree_util as jax_tree_util
+from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import (
+    VJPRuleCallable,
+)
+from ml_switcheroo_ir import LogicalGraph, LogicalNode, SymNode
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
 from zero_jax.numpy import ndarray as JaxArray
-from zero_jax.numpy._ndarray import _to_tensor as _jax_to_tensor
-from zero_orbax.types import PyTree as OrbaxPyTree
 
+from zero_optax._algebra.dialect import jax_array_to_compiler_tensor
+from zero_optax._algebra.errors import (
+    ArrayCoercionDomainFault,
+    raise_optax_domain_error,
+)
 from zero_optax._types import (
     ArrayLike,
     ArrayLikeProtocol,
@@ -38,21 +43,57 @@ from zero_optax._types import (
     CustomMappingPyTreeProtocol,
     DTypeLike,
     DTypeLikeProtocol,
+    FilterCallable,
+    FilterPredicateProtocol,
+    FilterSpec,
     MappableDataclassProtocol,
     MaskedNode,
     MaskOrFn,
     MaskTree,
+    MetadataVariableLeafProtocol,
     NamedTupleProtocol,
+    NestedScalarList,
     Params,
     PyTree,
     Scalar,
     ScalarOrSchedule,
+    SerializedTensorLeaf,
     ShapeDtypeProtocol,
     TensorLeaf,
     ToListArrayProtocol,
     Updates,
     VariableLeafProtocol,
+    is_filter_spec_object,
+    is_mask_fn,
+    to_filter_predicate,
 )
+
+as_tensor_obj = ensure_tensor
+
+
+def concrete_dim(dim: int | str | SymNode) -> int:
+    """Resolve a concrete or stringified tensor dimension into an `int`.
+
+    Args:
+        dim: Integer, numeric string, or symbolic dimension node.
+
+    Returns:
+        Concrete integer dimension size.
+    """
+    return dim if isinstance(dim, int) else int(str(dim))
+
+
+def concrete_shape(t: Tensor | ShapeDtypeProtocol) -> tuple[int, ...]:
+    """Extract a concrete `tuple[int, ...]` shape from a `Tensor` or `ShapeDtypeProtocol`.
+
+    Args:
+        t: Input tensor or shape-carrying array object.
+
+    Returns:
+        Tuple of concrete integer dimensions.
+    """
+    return tuple(concrete_dim(d) for d in t.shape)
+
 
 INF: float = float("inf")
 NEG_INF: float = float("-inf")
@@ -654,24 +695,39 @@ def _cast_vjp_rule(
     return (cotangent, *(UnconnectedGradients.ZERO for _ in node.inputs[1:]))
 
 
+def _bind_vjp_witness(op_name: str, rule: VJPRuleCallable) -> None:
+    """Register `rule` in both `_VJP_REGISTRY` and `DifferentiableOpDictionary` witnesses.
+
+    Args:
+        op_name: Canonical IR operation name.
+        rule: Vector-Jacobian Product rule callable.
+    """
+    _VJP_REGISTRY[op_name] = rule
+    register_differentiable_op_witness(op_name, vjp_rule=rule)
+
+
 def _register_autodiff_vjp_rules() -> None:
-    """Register complete VJP rules in `ml_switcheroo_compiler` for `zero_jax.grad` support."""
-    _VJP_REGISTRY["Sum"] = _sum_vjp_rule
-    _VJP_REGISTRY["ReduceSum"] = _sum_vjp_rule
-    _VJP_REGISTRY["Mean"] = _mean_vjp_rule
-    _VJP_REGISTRY["ReduceMean"] = _mean_vjp_rule
-    _VJP_REGISTRY["Max"] = _extrema_vjp_rule
-    _VJP_REGISTRY["ReduceMax"] = _extrema_vjp_rule
-    _VJP_REGISTRY["Min"] = _extrema_vjp_rule
-    _VJP_REGISTRY["ReduceMin"] = _extrema_vjp_rule
-    _VJP_REGISTRY["Where"] = _where_vjp_rule
-    _VJP_REGISTRY["Maximum"] = _maximum_vjp_rule
-    _VJP_REGISTRY["Minimum"] = _minimum_vjp_rule
-    _VJP_REGISTRY["Power"] = _power_vjp_rule
-    _VJP_REGISTRY["Pow"] = _power_vjp_rule
-    _VJP_REGISTRY["Reshape"] = _reshape_vjp_rule
-    _VJP_REGISTRY["ExpandDims"] = _expand_dims_vjp_rule
-    _VJP_REGISTRY["Cast"] = _cast_vjp_rule
+    """Register complete VJP rules and `DifferentiableOpDictionary` witnesses for `zero_jax.grad` support."""
+    unary_and_reduce_rules: tuple[tuple[str, VJPRuleCallable], ...] = (
+        ("Sum", _sum_vjp_rule),
+        ("ReduceSum", _sum_vjp_rule),
+        ("Mean", _mean_vjp_rule),
+        ("ReduceMean", _mean_vjp_rule),
+        ("Max", _extrema_vjp_rule),
+        ("ReduceMax", _extrema_vjp_rule),
+        ("Min", _extrema_vjp_rule),
+        ("ReduceMin", _extrema_vjp_rule),
+        ("Where", _where_vjp_rule),
+        ("Maximum", _maximum_vjp_rule),
+        ("Minimum", _minimum_vjp_rule),
+        ("Power", _power_vjp_rule),
+        ("Pow", _power_vjp_rule),
+        ("Reshape", _reshape_vjp_rule),
+        ("ExpandDims", _expand_dims_vjp_rule),
+        ("Cast", _cast_vjp_rule),
+    )
+    for op_name, vjp_fn in unary_and_reduce_rules:
+        _bind_vjp_witness(op_name, vjp_fn)
     for bin_op in (
         "Add",
         "Subtract",
@@ -682,7 +738,7 @@ def _register_autodiff_vjp_rules() -> None:
         "TrueDivide",
         "Div",
     ):
-        _VJP_REGISTRY[bin_op] = _make_bcast_binary_vjp(bin_op)
+        _bind_vjp_witness(bin_op, _make_bcast_binary_vjp(bin_op))
     for non_diff_op in (
         "Zeros",
         "ZerosLike",
@@ -709,7 +765,7 @@ def _register_autodiff_vjp_rules() -> None:
         "Round",
         "Sign",
     ):
-        _VJP_REGISTRY[non_diff_op] = _zero_vjp_rule
+        _bind_vjp_witness(non_diff_op, _zero_vjp_rule)
 
 
 _register_autodiff_vjp_rules()
@@ -763,7 +819,7 @@ RawNestedScalar = Union[Tensor, int, float, bool, Sequence["RawNestedScalar"]]
 
 
 def _to_raw_array_input(
-    val: ArrayLike | JaxArrayLikeSpec | OrbaxPyTree,
+    val: ArrayLike | JaxArrayLikeSpec | NestedScalarList,
 ) -> RawNestedScalar:
     """Recursively unwrap an `ArrayLike` into a `Tensor`, scalar, or nested sequence of scalars.
 
@@ -780,7 +836,12 @@ def _to_raw_array_input(
         return val
     if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
         return [_to_raw_array_input(item) for item in val]
-    raise TypeError(f"Unsupported ArrayLike input type: {type(val)!r}.")
+    raise_optax_domain_error(
+        ArrayCoercionDomainFault(
+            actual_type=repr(type(val)),
+            detail=f"Unsupported ArrayLike input type: {type(val)!r}.",
+        )
+    )
 
 
 def asarray(val: ArrayLike, dtype: DTypeLike = None) -> Tensor:
@@ -801,17 +862,14 @@ def asarray(val: ArrayLike, dtype: DTypeLike = None) -> Tensor:
         val = val.value
     target_dtype = _resolve_dtype(dtype)
     if isinstance(val, JaxArray):
-        raw_tensor = _jax_to_tensor(val)
+        raw_tensor = jax_array_to_compiler_tensor(val)
         if target_dtype is None or raw_tensor.dtype == target_dtype:
             return raw_tensor
-        return _jax_to_tensor(lax.convert_element_type(val, target_dtype.value))
+        return as_tensor_obj(CastDTypeOp()(raw_tensor, dtype=target_dtype.value))
     if isinstance(val, Tensor):
-        lifted = _jax_to_tensor(val)
-        if target_dtype is None or lifted.dtype == target_dtype:
-            return lifted
-        return _jax_to_tensor(
-            lax.convert_element_type(JaxArray(lifted), target_dtype.value)
-        )
+        if target_dtype is None or val.dtype == target_dtype:
+            return val
+        return as_tensor_obj(CastDTypeOp()(val, dtype=target_dtype.value))
     if (
         isinstance(val, (list, tuple))
         and len(val) > 0
@@ -1004,8 +1062,6 @@ def abs_val(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise absolute value Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.abs(x))
     return as_tensor_obj(ops.abs(asarray(x)))
 
 
@@ -1021,8 +1077,6 @@ def exp(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise exponential Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.exp(x))
     return as_tensor_obj(ops.exp(asarray(x)))
 
 
@@ -1035,8 +1089,6 @@ def log(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise natural logarithm Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.log(x))
     return as_tensor_obj(ops.log(asarray(x)))
 
 
@@ -1049,8 +1101,6 @@ def log1p(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise log(1 + x) Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.log1p(x))
     return as_tensor_obj(ops.log1p(asarray(x)))
 
 
@@ -1063,8 +1113,6 @@ def sqrt(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise square root Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.sqrt(x))
     return as_tensor_obj(ops.sqrt(asarray(x)))
 
 
@@ -1077,8 +1125,6 @@ def sign(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise sign Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.sign(x))
     return as_tensor_obj(ops.sign(asarray(x)))
 
 
@@ -1091,8 +1137,6 @@ def cos(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise cosine Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.cos(x))
     return as_tensor_obj(ops.cos(asarray(x)))
 
 
@@ -1105,8 +1149,6 @@ def sin(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise sine Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.sin(x))
     return as_tensor_obj(ops.sin(asarray(x)))
 
 
@@ -1119,8 +1161,6 @@ def floor(x: ArrayLike) -> Tensor:
     Returns:
         Element-wise floor Tensor.
     """
-    if isinstance(x, JaxArray):
-        return _jax_to_tensor(lax.floor(x))
     return as_tensor_obj(ops.floor(asarray(x)))
 
 
@@ -1346,7 +1386,8 @@ def take_along_axis(arr: ArrayLike, indices: ArrayLike, axis: int) -> Tensor:
         and norm_ax == ndim - 1
         and 0 not in arr_t.shape
     ):
-        dim_k = arr_t.shape[-1]
+        arr_shape = concrete_shape(arr_t)
+        dim_k = arr_shape[-1]
         k_range = reshape(arange(dim_k), (1,) * ndim + (dim_k,))
         idx_exp = expand_dims(idx_t, -1)
         one_hot = idx_exp == k_range
@@ -1452,8 +1493,8 @@ def _replace_variable_leaf(
 ) -> VariableLeafProtocol:
     """Create a new `VariableLeafProtocol` container of the same type holding `new_val`.
 
-    Uses `leaf.replace(...)` on `zero_flax.nnx.Variable` instances to preserve variable
-    metadata (`tag`, `role`, `lora_rank`, etc.) and wraps `Tensor` values in
+    Uses `leaf.replace(...)` on `MetadataVariableLeafProtocol` instances to preserve
+    variable metadata (`tag`, `role`, `lora_rank`, etc.) and wraps `Tensor` values in
     `zero_jax.numpy.ndarray` (`JaxArray`) when the original variable leaf held a `JaxArray`.
 
     Args:
@@ -1468,7 +1509,7 @@ def _replace_variable_leaf(
         if isinstance(new_val, Tensor) and isinstance(leaf.value, JaxArray)
         else new_val
     )
-    if isinstance(leaf, Variable) and isinstance(
+    if isinstance(leaf, MetadataVariableLeafProtocol) and isinstance(
         wrapped_val, (JaxArray, Tensor, int, float, bool, type(None))
     ):
         replaced_leaf: VariableLeafProtocol = leaf.replace(wrapped_val)
@@ -1496,6 +1537,7 @@ def _coerce_pytree_child(child: CustomMappingChild | MaskTree | ArrayLike) -> Py
             bool,
             type(None),
             MaskedNode,
+            SerializedTensorLeaf,
             ArrayLikeProtocol,
             ToListArrayProtocol,
             ShapeDtypeProtocol,
@@ -1656,7 +1698,7 @@ def _extract_leaf(node: PyTree) -> TensorLeaf:
     return node
 
 
-def _is_optax_leaf(node: JaxArrayLikeSpec) -> bool:
+def _is_optax_leaf(node: JaxArrayLikeSpec | PyTree) -> bool:
     """Check whether `node` should be treated as an atomic PyTree leaf in `zero_jax.tree_util`.
 
     Args:
@@ -1713,17 +1755,17 @@ def _tree_map_impl(
         ValueError: If container structures or lengths do not match across `tree` and `rest`.
     """
     if isinstance(tree, MappableDataclassProtocol):
-        field_names = tree.__chex_mappable_fields__()
-        field_values = [_coerce_pytree_child(v) for v in tree.__chex_field_values__()]
+        field_names = tree.chex_mappable_fields()
+        field_values = [_coerce_pytree_child(v) for v in tree.chex_field_values()]
         primary_fields = dict(zip(field_names, field_values))
         rest_field_maps: list[dict[str, PyTree]] = []
         for r in rest:
             if (
                 isinstance(r, MappableDataclassProtocol)
-                and r.__chex_mappable_fields__() == field_names
+                and r.chex_mappable_fields() == field_names
             ):
-                r_vals = [_coerce_pytree_child(v) for v in r.__chex_field_values__()]
-                rest_field_maps.append(dict(zip(r.__chex_mappable_fields__(), r_vals)))
+                r_vals = [_coerce_pytree_child(v) for v in r.chex_field_values()]
+                rest_field_maps.append(dict(zip(r.chex_mappable_fields(), r_vals)))
             else:
                 raise ValueError(
                     "PyTree structure mismatch: expected MappableDataclass with matching fields."
@@ -1778,7 +1820,7 @@ def tree_leaves(tree: PyTree) -> list[TensorLeaf]:
     """
     if isinstance(tree, MappableDataclassProtocol):
         dc_leaves: list[TensorLeaf] = []
-        for fval in tree.__chex_field_values__():
+        for fval in tree.chex_field_values():
             dc_leaves.extend(tree_leaves(_coerce_pytree_child(fval)))
         return dc_leaves
     if isinstance(tree, (Mapping, CustomMappingPyTreeProtocol)):
@@ -1793,9 +1835,7 @@ def tree_leaves(tree: PyTree) -> list[TensorLeaf]:
         return seq_leaves
     if isinstance(tree, MaskedNode):
         return []
-    jax_leaf: Tensor | None = None if tree is None else asarray(tree)
-    raw_leaves = jax_tree_util.tree_leaves(jax_leaf, is_leaf=_is_optax_leaf)
-    return [tree for _ in raw_leaves]
+    return [tree]
 
 
 def tree_zeros_like(tree: Params, dtype: DTypeLike = None) -> Updates:
@@ -1996,36 +2036,34 @@ def evaluate_schedule(
 
 def _is_filter_spec(
     obj: MaskOrFn | PyTree,
-) -> TypeGuard[Filter | type[VariableBase]]:
-    """Check whether `obj` is a `zero_flax.nnx.Filter` instance or `VariableBase` subclass.
+) -> TypeGuard[FilterSpec]:
+    """Check whether `obj` is a structural `FilterPredicateProtocol` or variable leaf class.
 
     Args:
         obj: Candidate mask specification.
 
     Returns:
-        True if `obj` is a `Filter` or `VariableBase` subclass.
+        True if `obj` is a structural filter object or variable class.
     """
-    return isinstance(obj, Filter) or (
-        isinstance(obj, type) and issubclass(obj, VariableBase)
-    )
+    return is_filter_spec_object(obj)
 
 
 def evaluate_filter_mask_tree(
-    filter_spec: Filter | type[VariableBase],
+    filter_spec: FilterSpec | FilterCallable,
     params: Params,
     prefix: tuple[str, ...] = (),
 ) -> MaskTree:
-    """Evaluate a `zero_flax.nnx.Filter` predicate across `params` to build a boolean `MaskTree`.
+    """Evaluate a structural filter predicate across `params` to build a boolean `MaskTree`.
 
     Args:
-        filter_spec: `Filter` instance or `VariableBase` subclass (e.g., `OfType(Param)`).
+        filter_spec: `FilterPredicateProtocol` instance, variable class, or `(path, value) -> bool` callable.
         params: Target parameters PyTree.
         prefix: Current tuple of string path segments from the root.
 
     Returns:
         Boolean `MaskTree` matching the container structure of `params`.
     """
-    predicate = to_predicate(filter_spec)
+    predicate = to_filter_predicate(filter_spec)
     if isinstance(params, MappableDataclassProtocol):
         return tuple(
             evaluate_filter_mask_tree(
@@ -2034,8 +2072,8 @@ def evaluate_filter_mask_tree(
                 (*prefix, fname),
             )
             for fname, val in zip(
-                params.__chex_mappable_fields__(),
-                params.__chex_field_values__(),
+                params.chex_mappable_fields(),
+                params.chex_field_values(),
             )
         )
     if isinstance(params, (Mapping, CustomMappingPyTreeProtocol)):
@@ -2057,16 +2095,14 @@ def evaluate_filter_mask_tree(
             evaluate_filter_mask_tree(predicate, item, (*prefix, str(idx)))
             for idx, item in enumerate(params)
         ]
-    if isinstance(params, (VariableBase, JaxArray, int, float, bool, type(None))):
-        return bool(predicate(prefix, params))
-    return bool(predicate(prefix, None))
+    return bool(predicate(prefix, params))
 
 
 def resolve_mask(mask: MaskOrFn, params: Params) -> MaskTree | None:
-    """Resolve an optional mask, `zero_flax.nnx.Filter`, or mask callable against `params`.
+    """Resolve an optional mask, structural filter predicate, or mask callable against `params`.
 
     Args:
-        mask: Boolean mask PyTree, `zero_flax.nnx.Filter` / `Variable` type,
+        mask: Boolean mask PyTree, `FilterPredicateProtocol` / variable class,
             callable `(Params) -> MaskTree`, or None.
         params: Current model parameters PyTree.
 
@@ -2075,11 +2111,11 @@ def resolve_mask(mask: MaskOrFn, params: Params) -> MaskTree | None:
     """
     if mask is None:
         return None
-    if isinstance(mask, (Filter, type)):
+    if _is_filter_spec(mask):
         return evaluate_filter_mask_tree(mask, params)
-    if callable(mask):
+    if is_mask_fn(mask):
         resolved = mask(params)
-        if isinstance(resolved, (Filter, type)):
+        if _is_filter_spec(resolved):
             return evaluate_filter_mask_tree(resolved, params)
         return resolved
     return mask
@@ -2094,9 +2130,11 @@ def _coerce_submask(val: PyTree | MaskTree) -> MaskTree:
     Returns:
         Validated `MaskTree`.
     """
-    if isinstance(val, (bool, Filter, VariableLeafProtocol)):
+    if not isinstance(val, type) and isinstance(
+        val, (bool, FilterPredicateProtocol, VariableLeafProtocol)
+    ):
         return val
-    if isinstance(val, type) and issubclass(val, VariableBase):
+    if is_filter_spec_object(val):
         return val
     if isinstance(val, tuple):
         return tuple(_coerce_submask(item) for item in val)
@@ -2303,7 +2341,7 @@ def squeeze_axes(x: Tensor, axis: int | tuple[int, ...] | None) -> Tensor:
     ndim = x.ndim
     axes = (axis,) if isinstance(axis, int) else axis
     norm_axes = {a if a >= 0 else ndim + a for a in axes}
-    new_shape = [dim for i, dim in enumerate(x.shape) if i not in norm_axes]
+    new_shape = [dim for i, dim in enumerate(concrete_shape(x)) if i not in norm_axes]
     return reshape(x, new_shape)
 
 
@@ -2317,6 +2355,8 @@ __all__ = [
     "asarray",
     "clip",
     "concatenate",
+    "concrete_dim",
+    "concrete_shape",
     "cos",
     "evaluate_filter_mask_tree",
     "evaluate_schedule",

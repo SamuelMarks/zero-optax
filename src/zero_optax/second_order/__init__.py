@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Union
 
-from zero_optax._tree import arange, asarray, where
+from zero_optax._algebra.errors import ShapeRankDomainFault, raise_optax_domain_error
+from zero_optax._tree import arange, asarray, concrete_shape, where
 from zero_optax._types import (
     ArrayLike,
     Params,
@@ -40,7 +41,7 @@ def _flat_grad_1d(
     Returns:
         1D gradient `Tensor` of the same shape as `flat_p`.
     """
-    n = flat_p.shape[0]
+    n = concrete_shape(flat_p)[0]
     idx_vec = arange(n)
     g_out: list[float] = []
     for idx in range(n):
@@ -77,9 +78,16 @@ def hvp(
     """
     flat_p_t, meta = _flatten_pytree_to_1d(params)
     v_t = asarray(v)
-    n = flat_p_t.shape[0]
-    if v_t.ndim != 1 or v_t.shape[0] != n:
-        raise ValueError(f"`v` must be a 1D vector of size {n}, got shape {v_t.shape}.")
+    v_shape = concrete_shape(v_t)
+    n = concrete_shape(flat_p_t)[0]
+    if v_t.ndim != 1 or v_shape[0] != n:
+        raise_optax_domain_error(
+            ShapeRankDomainFault(
+                actual_shape=v_shape,
+                expected_pattern=f"({n},)",
+                operation=f"`v` must be a 1D vector of size {n}, got shape {v_shape}.",
+            )
+        )
 
     eps_h = 1e-3
     g_plus = _flat_grad_1d(loss, flat_p_t + eps_h * v_t, params, meta, inputs, targets)
@@ -105,7 +113,7 @@ def hessian_diag(
         1D `Tensor` containing the diagonal entries of the Hessian matrix.
     """
     flat_p_t, meta = _flatten_pytree_to_1d(params)
-    n = flat_p_t.shape[0]
+    n = concrete_shape(flat_p_t)[0]
     f0 = float(asarray(loss(params, inputs, targets)).item())
     eps = 1e-3
     idx_vec = arange(n)

@@ -1,12 +1,13 @@
-"""AST-based static linter enforcing 100% docstrings and strict typing invariants.
+"""AST-based static linter enforcing 100% docstrings and Haskell-inspired strict typing invariants.
 
 Checks across `src/`, `scripts/`, and `tests/`:
 1. Module, class, and function docstrings must be present.
 2. Every function parameter (except `self` and `cls`) must be documented in `Args:`.
 3. Every function parameter and return type must have an explicit type annotation.
-4. No usage of `Any`, `object`, `typing.cast`, `vars`, or `__dict__`.
-5. No usage of `getattr`, `setattr`, or `hasattr` in `src/`.
-6. No `# type: ignore` comments anywhere in `src/`, `scripts/`, or `tests/`.
+4. No usage of `Any`, `object`, `TYPE_CHECKING`, `typing.cast`, `vars`, `dir`, `globals`, or `locals`.
+5. No usage of `getattr`, `setattr`, `hasattr`, `delattr`, `eval`, or `exec`.
+6. No banned dunder attribute accesses (`__dict__`, `__class__`, `__bases__`, `__mro__`, etc.).
+7. No `# type: ignore`, `# pragma: no cover`, or `# noqa` comments anywhere.
 """
 
 from __future__ import annotations
@@ -21,16 +22,48 @@ from pathlib import Path
 FORBIDDEN_NAMES: set[str] = {
     "Any",
     "object",
+    "TYPE_CHECKING",
     "cast",
     "vars",
+    "dir",
     "getattr",
     "setattr",
     "hasattr",
     "delattr",
     "eval",
     "exec",
+    "globals",
+    "locals",
 }
-FORBIDDEN_ATTRS: set[str] = {"__dict__", "__setattr__", "__getattribute__"}
+FORBIDDEN_ATTRS: set[str] = {
+    "__dict__",
+    "__class__",
+    "__bases__",
+    "__mro__",
+    "__subclasses__",
+    "__array__",
+    "__jax_array__",
+    "__setattr__",
+    "__getattribute__",
+    "__getattr__",
+    "__get__",
+    "Any",
+    "TYPE_CHECKING",
+    "cast",
+    "getattr",
+    "setattr",
+    "hasattr",
+    "delattr",
+    "vars",
+    "dir",
+    "eval",
+    "exec",
+    "globals",
+    "locals",
+}
+FORBIDDEN_SRC_ONLY_ATTRS: set[str] = {
+    "__orbax_state_type__",
+}
 
 
 def check_pyproject_mypy_config(pyproject_path: Path | None = None) -> list[str]:
@@ -103,18 +136,34 @@ def _has_returns_section(docstring: str) -> bool:
     )
 
 
-def _is_none_return(annotation: ast.expr) -> bool:
-    """Check whether a return annotation AST node represents `None`.
+def _is_none_or_noreturn(annotation: ast.expr) -> bool:
+    """Check whether a return annotation AST node represents `None` or `NoReturn`.
 
     Args:
         annotation: AST expression node for `node.returns`.
 
     Returns:
-        True if the return annotation is `None`.
+        True if the return annotation is `None` or `NoReturn`.
     """
     return (isinstance(annotation, ast.Constant) and annotation.value is None) or (
-        isinstance(annotation, ast.Name) and annotation.id == "None"
+        isinstance(annotation, ast.Name) and annotation.id in ("None", "NoReturn")
     )
+
+
+def _dunder_all_group_key(symbol: str) -> tuple[int, str]:
+    """Compute Ruff `RUF022`-compatible isort group key `(case_group, symbol)` for `__all__`.
+
+    Args:
+        symbol: Exported symbol string in `__all__`.
+
+    Returns:
+        Tuple `(group_index, symbol)` grouping `ALL_CAPS`, `CamelCase`, and `snake_case`.
+    """
+    if symbol.isupper():
+        return (0, symbol)
+    if symbol[:1].isupper():
+        return (1, symbol)
+    return (2, symbol)
 
 
 def _check_src_dunder_all(filepath: Path, tree: ast.Module) -> list[str]:
@@ -140,7 +189,9 @@ def _check_src_dunder_all(filepath: Path, tree: ast.Module) -> list[str]:
                     for elt in node.value.elts
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                 ]
-                if items != sorted(items):
+                if items != sorted(items) and items != sorted(
+                    items, key=_dunder_all_group_key
+                ):
                     return [
                         f"{filepath}:{node.lineno}: '__all__' must be sorted alphabetically."
                     ]
@@ -149,7 +200,7 @@ def _check_src_dunder_all(filepath: Path, tree: ast.Module) -> list[str]:
 
 
 def lint_file(filepath: Path, is_src: bool = False) -> list[str]:
-    """Lint a single Python file for typing, reflection, and docstring violations.
+    """Lint a single Python file for typing, reflection, pragma, and docstring violations.
 
     Args:
         filepath: Path to the Python file to inspect.
@@ -164,12 +215,19 @@ def lint_file(filepath: Path, is_src: bool = False) -> list[str]:
 
     with filepath.open("rb") as f_bytes:
         for tok in tokenize.tokenize(f_bytes.readline):
-            if tok.type == tokenize.COMMENT and re.search(
-                r"#\s*type:\s*ignore", tok.string
-            ):
-                errors.append(
-                    f"{filepath}:{tok.start[0]}: Forbidden '# type: ignore' comment."
-                )
+            if tok.type == tokenize.COMMENT:
+                if re.search(r"#\s*type:\s*ignore", tok.string):
+                    errors.append(
+                        f"{filepath}:{tok.start[0]}: Forbidden '# type: ignore' comment."
+                    )
+                if re.search(r"#\s*pragma:\s*no\s*cover", tok.string):
+                    errors.append(
+                        f"{filepath}:{tok.start[0]}: Forbidden '# pragma: no cover' comment."
+                    )
+                if re.search(r"#\s*noqa\b", tok.string):
+                    errors.append(
+                        f"{filepath}:{tok.start[0]}: Forbidden '# noqa' comment."
+                    )
 
     if not ast.get_docstring(tree):
         errors.append(f"{filepath}:1: Missing module docstring.")
@@ -184,9 +242,11 @@ def lint_file(filepath: Path, is_src: bool = False) -> list[str]:
                     f"{filepath}:{node.lineno}: Forbidden identifier '{node.id}'."
                 )
         elif isinstance(node, ast.Attribute):
-            if node.attr in FORBIDDEN_ATTRS:
+            if node.attr in FORBIDDEN_ATTRS or (
+                is_src and node.attr in FORBIDDEN_SRC_ONLY_ATTRS
+            ):
                 errors.append(
-                    f"{filepath}:{node.lineno}: Forbidden dunder attribute '{node.attr}'."
+                    f"{filepath}:{node.lineno}: Forbidden dunder or reflection attribute '{node.attr}'."
                 )
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
@@ -212,7 +272,7 @@ def lint_file(filepath: Path, is_src: bool = False) -> list[str]:
             elif (
                 is_src
                 and doc
-                and not _is_none_return(node.returns)
+                and not _is_none_or_noreturn(node.returns)
                 and not _has_returns_section(doc)
             ):
                 errors.append(

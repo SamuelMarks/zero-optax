@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import TypeGuard
 
-from typing_extensions import TypeGuard
-
+from zero_optax._algebra.errors import raise_optax_boundary
+from zero_optax._algebra.identifiers import validate_non_negative_scalar
 from zero_optax._tree import (
     abs_tensor,
     asarray,
+    concrete_shape,
     maximum,
     minimum,
     reshape,
@@ -245,8 +247,13 @@ def projection_simplex(
         ValueError: If `scale` is negative.
     """
     scale_val = 1.0 if scale is None else float(scale)
-    if scale_val < 0.0:
-        raise ValueError(f"scale must be non-negative, got {scale_val}.")
+    raise_optax_boundary(
+        validate_non_negative_scalar(
+            scale_val,
+            param_name="scale",
+            message=f"scale must be non-negative, got {scale_val}.",
+        )
+    )
     if scale_val == 0.0:
         return tree_full_like(tree, 0.0)
 
@@ -260,7 +267,7 @@ def projection_simplex(
         t = asarray(leaf)
         vals = _flatten_tensor_floats(t)
         flat_all.extend(v / scale_val for v in vals)
-        leaf_Metadata.append((t.shape, t.dtype.value))
+        leaf_Metadata.append((concrete_shape(t), t.dtype.value))
 
     proj_unit = _project_unit_simplex_1d(flat_all)
     proj_scaled = [v * scale_val for v in proj_unit]

@@ -13,6 +13,7 @@ from zero_optax._tree import (
     _rebuild_sequence,
     _unwrap_leaf,
     asarray,
+    concrete_shape,
     full_like,
     maximum,
     minimum,
@@ -307,7 +308,7 @@ def _init_sm3_nu_tree(tree: Params) -> Updates:
     p_t = asarray(unwrapped)
     if p_t.ndim == 0:
         return [zeros((), dtype=p_t.dtype)]
-    return [zeros((dim_sz,), dtype=p_t.dtype) for dim_sz in p_t.shape]
+    return [zeros((dim_sz,), dtype=p_t.dtype) for dim_sz in concrete_shape(p_t)]
 
 
 def _update_sm3_leaf(
@@ -337,7 +338,7 @@ def _update_sm3_leaf(
         return g_leaf, nu_node
     g_t = asarray(u_g)
     m_t = asarray(u_m)
-    shape = g_t.shape
+    shape = concrete_shape(g_t)
     ndim = g_t.ndim
     covers: list[Tensor] = [
         c if isinstance(c, Tensor) else zeros((), dtype=g_t.dtype) for c in nu_node
@@ -489,18 +490,20 @@ def scale_by_sm3(
 def sm3(
     learning_rate: ScalarOrSchedule,
     momentum: float = 0.9,
+    eps: float = 1e-8,
 ) -> GradientTransformation[tuple[OptState, ...]]:
     """The SM3 (Square-root of Minima of Sums of Maxima of Squared-gradients) optimizer.
 
     Args:
         learning_rate: Global scaling factor (`step_size`) or learning rate `Schedule`.
         momentum: Momentum decay rate (default `0.9`).
+        eps: Small constant added to denominator to prevent division by zero (default `1e-8`).
 
     Returns:
         A `GradientTransformation` implementing SM3.
     """
     return chain(
-        scale_by_sm3(b1=momentum),
+        scale_by_sm3(b1=momentum, eps=eps),
         scale_by_learning_rate(learning_rate),
     )
 

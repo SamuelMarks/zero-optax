@@ -4,33 +4,38 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Generic, NamedTuple, Protocol, TypeVar, Union
+from typing import Generic, NamedTuple, Protocol, TypeGuard, TypeVar, Union
 
-from typing_extensions import TypeGuard
 from zero_jax import tree_util as jax_tree_util
-from zero_orbax.checkpoint import Future as OrbaxFuture
-from zero_orbax.core import SerializedArray
-from zero_orbax.types import PyTree as OrbaxPyTree
 
+from zero_optax._algebra.errors import (
+    PyTreeStructureDomainFault,
+    raise_optax_domain_error,
+)
 from zero_optax._tree import (
     _coerce_pytree_child,
     _rebuild_mapping,
     _replace_variable_leaf,
     asarray,
+    concrete_shape,
     tree_zeros_like,
 )
 from zero_optax._types import (
     Array,
     ArrayLikeProtocol,
+    AttrKeyEntry,
     CustomMappingPyTreeProtocol,
+    FutureResultProtocol,
     MappableDataclassProtocol,
     MaskedNode,
+    NestedScalarList,
     OptStateProtocol,
     Params,
     PyTree,
     Scalar,
     ScalarOrSchedule,
     Schedule,
+    SerializedTensorLeaf,
     StateDictTree,
     Tensor,
     ToListArrayProtocol,
@@ -62,6 +67,14 @@ class _OptStateDataclassBase(Mapping[str, PyTree]):
         super().__init_subclass__()
         register_opt_state_pytree(cls)
 
+    def orbax_state_type(self) -> str:
+        """Return the canonical checkpoint state type identifier for this optimizer state.
+
+        Returns:
+            Class name string of the concrete `OptState` type.
+        """
+        return type(self).__name__
+
     @property
     def __orbax_state_type__(self) -> str:
         """Return the canonical Orbax state type identifier for this optimizer state.
@@ -69,7 +82,7 @@ class _OptStateDataclassBase(Mapping[str, PyTree]):
         Returns:
             Class name string of the concrete `OptState` type.
         """
-        return type(self).__name__
+        return self.orbax_state_type()
 
     def _asdict(self) -> dict[str, PyTree]:
         """Return an ordered mapping from field names to their current state values.
@@ -81,21 +94,21 @@ class _OptStateDataclassBase(Mapping[str, PyTree]):
 
     def tree_flatten_with_keys(
         self,
-    ) -> tuple[list[tuple[jax_tree_util.GetAttrKey, PyTree]], tuple[str, ...]]:
-        """Flatten this optimizer state into `(GetAttrKey(field), value)` pairs and field names.
+    ) -> tuple[list[tuple[AttrKeyEntry, PyTree]], tuple[str, ...]]:
+        """Flatten this optimizer state into `(AttrKeyEntry(field), value)` pairs and field names.
 
         Returns:
             Tuple of `(key_value_pairs, field_names_tuple)`.
         """
         return (
             [
-                (jax_tree_util.GetAttrKey(k), v)
+                (AttrKeyEntry(k), v)
                 for k, v in zip(
-                    self.__chex_mappable_fields__(),
-                    self.__chex_field_values__(),
+                    self.chex_mappable_fields(),
+                    self.chex_field_values(),
                 )
             ],
-            self.__chex_mappable_fields__(),
+            self.chex_mappable_fields(),
         )
 
     @classmethod
@@ -116,7 +129,7 @@ class _OptStateDataclassBase(Mapping[str, PyTree]):
         del aux_data
         return cls._make(list(children))
 
-    def __chex_mappable_fields__(self) -> tuple[str, ...]:
+    def chex_mappable_fields(self) -> tuple[str, ...]:
         """Return the ordered tuple of field names for `zero_chex` PyTree traversal.
 
         Returns:
@@ -124,7 +137,7 @@ class _OptStateDataclassBase(Mapping[str, PyTree]):
         """
         return self._fields
 
-    def __chex_field_values__(self) -> tuple[PyTree, ...]:
+    def chex_field_values(self) -> tuple[PyTree, ...]:
         """Return the ordered tuple of field values for `zero_chex` PyTree traversal.
 
         Returns:
@@ -573,7 +586,7 @@ def stateless(
     return GradientTransformation(init_fn, update_fn)
 
 
-def _tensor_to_nested_list(t: Tensor) -> OrbaxPyTree:
+def _tensor_to_nested_list(t: Tensor) -> NestedScalarList:
     """Convert a `Tensor` into a nested Python list or scalar matching `t.shape`.
 
     Args:
@@ -583,23 +596,29 @@ def _tensor_to_nested_list(t: Tensor) -> OrbaxPyTree:
         Scalar (if 0-D) or nested list of scalars matching `t.shape`.
     """
     if t.ndim == 0:
-        return t.item()
+        raw_scalar = t.item()
+        dt_name = t.dtype.value
+        if dt_name == "bool":
+            return bool(raw_scalar)
+        if "int" in dt_name:
+            return int(raw_scalar)
+        return float(raw_scalar)
     return [_tensor_to_nested_list(sub) for sub in t]
 
 
-def _tensor_to_serialized_array(t: Tensor) -> SerializedArray:
-    """Convert a `Tensor` into a `zero_orbax.core.SerializedArray`.
+def _tensor_to_serialized_array(t: Tensor) -> SerializedTensorLeaf:
+    """Convert a `Tensor` into an immutable `SerializedTensorLeaf`.
 
     Args:
         t: Input `Tensor`.
 
     Returns:
-        `SerializedArray` with nested data, shape, and dtype name.
+        `SerializedTensorLeaf` with nested data, shape, and canonical dtype name.
     """
     dt_str = str(t.dtype)
     clean_dt = dt_str[6:] if dt_str.startswith("DType.") else dt_str
-    return SerializedArray(
-        data=_tensor_to_nested_list(t), shape=t.shape, dtype=clean_dt
+    return SerializedTensorLeaf(
+        data=_tensor_to_nested_list(t), shape=concrete_shape(t), dtype=clean_dt
     )
 
 
@@ -610,18 +629,16 @@ def opt_state_to_state_dict(state: OptState) -> StateDictTree:
         state: Optimizer state (`OptStateProtocol`, tuple, list, mapping, or leaf).
 
     Returns:
-        Pure dictionary/tuple/array PyTree suitable for `zero-orbax` or `zero-flax` serialization.
+        Pure dictionary/tuple/array PyTree suitable for checkpoint serialization.
     """
     if isinstance(state, MaskedNode):
-        return {"__orbax_state_type__": state.__orbax_state_type__}
+        return {"__orbax_state_type__": state.orbax_state_type()}
     if isinstance(state, MappableDataclassProtocol) and not isinstance(
         state, _OptStateDataclassBase
     ):
         return {
             k: opt_state_to_state_dict(_coerce_pytree_child(v))
-            for k, v in zip(
-                state.__chex_mappable_fields__(), state.__chex_field_values__()
-            )
+            for k, v in zip(state.chex_mappable_fields(), state.chex_field_values())
         }
     if isinstance(state, OptStateProtocol):
         raw_map = state._asdict()
@@ -637,6 +654,8 @@ def opt_state_to_state_dict(state: OptState) -> StateDictTree:
         return [opt_state_to_state_dict(item) for item in state]
     if isinstance(state, VariableLeafProtocol):
         return opt_state_to_state_dict(asarray(state.value))
+    if isinstance(state, SerializedTensorLeaf):
+        return state
     if isinstance(state, Tensor):
         return _tensor_to_serialized_array(state)
     if isinstance(state, (int, float, bool, type(None))):
@@ -645,17 +664,21 @@ def opt_state_to_state_dict(state: OptState) -> StateDictTree:
 
 
 def _unwrap_orbax_state_dict(
-    state_dict: PyTree | OrbaxPyTree | OrbaxFuture,
+    state_dict: PyTree | StateDictTree | FutureResultProtocol,
 ) -> PyTree:
-    """Normalize a restored `zero-orbax` payload or `Future` into a `zero-optax` `PyTree`.
+    """Normalize a restored checkpoint payload or `FutureResultProtocol` into a `zero-optax` `PyTree`.
 
     Args:
-        state_dict: Restored checkpoint payload or `Future`.
+        state_dict: Restored checkpoint payload or future object.
 
     Returns:
         Normalized `zero-optax` `PyTree`.
     """
-    raw = state_dict.result() if isinstance(state_dict, OrbaxFuture) else state_dict
+    raw = (
+        state_dict.result()
+        if isinstance(state_dict, FutureResultProtocol)
+        else state_dict
+    )
     if isinstance(raw, MaskedNode):
         return raw
     if isinstance(raw, OptStateProtocol):
@@ -664,6 +687,7 @@ def _unwrap_orbax_state_dict(
         raw,
         (
             Tensor,
+            SerializedTensorLeaf,
             float,
             int,
             bool,
@@ -688,13 +712,13 @@ def _unwrap_orbax_state_dict(
 
 def opt_state_from_state_dict(
     template: OptState,
-    state_dict: PyTree | OrbaxPyTree | OrbaxFuture,
+    state_dict: PyTree | StateDictTree | FutureResultProtocol,
 ) -> OptState:
     """Reconstruct a strongly-typed `OptState` from a serialized `state_dict` using `template`.
 
     Args:
         template: Reference `OptState` structure (e.g., from `tx.init(params)`).
-        state_dict: Deserialized PyTree dictionary or tuple from `opt_state_to_state_dict` or `zero-orbax`.
+        state_dict: Deserialized PyTree dictionary, tuple, or future from `opt_state_to_state_dict`.
 
     Returns:
         Reconstructed `OptState` matching the exact classes and leaf types of `template`.
@@ -721,8 +745,12 @@ def opt_state_from_state_dict(
                 for k, val in zip(template._fields, norm_dict)
             ]
             return template._make(reconstructed)
-        raise TypeError(
-            f"Cannot restore {type(template).__name__} from {type(norm_dict).__name__}."
+        raise_optax_domain_error(
+            PyTreeStructureDomainFault(
+                context="opt_state_from_state_dict",
+                detail=f"Cannot restore {type(template).__name__} from {type(norm_dict).__name__}.",
+                is_type_error=True,
+            )
         )
     if isinstance(template, (Mapping, CustomMappingPyTreeProtocol)) and isinstance(
         norm_dict, (Mapping, CustomMappingPyTreeProtocol)
@@ -755,7 +783,15 @@ def opt_state_from_state_dict(
         return _replace_variable_leaf(template, restored_val)
     if isinstance(template, Tensor) and isinstance(
         norm_dict,
-        (Tensor, int, float, bool, ArrayLikeProtocol, ToListArrayProtocol),
+        (
+            Tensor,
+            SerializedTensorLeaf,
+            int,
+            float,
+            bool,
+            ArrayLikeProtocol,
+            ToListArrayProtocol,
+        ),
     ):
         return asarray(norm_dict, dtype=template.dtype)
     return norm_dict
