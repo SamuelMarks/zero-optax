@@ -184,8 +184,6 @@ class ShapeDtypeProtocol(Protocol):
         DTypeLikeProtocol,
         str,
         type[Union[int, float, complex, bool]],
-        Tensor,
-        ShapeDtypeProtocol,
         JaxArrayLikeSpec,
         None,
     ]:
@@ -201,7 +199,7 @@ class ShapeDtypeProtocol(Protocol):
 class ArrayLikeProtocol(ShapeDtypeProtocol, Protocol):
     """Structural protocol for array-like objects exposing `.tolist()`, `.shape`, and `.dtype`."""
 
-    def tolist(self) -> Union[ArrayLike, JaxArrayLikeSpec, NestedScalarList]:
+    def tolist(self) -> Union[JaxArrayLikeSpec, NestedScalarList]:
         """Return the array contents as a Python scalar or nested list.
 
         Returns:

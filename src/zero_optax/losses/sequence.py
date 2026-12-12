@@ -26,20 +26,21 @@ from zero_optax._tree import (
 from zero_optax._types import ArrayLike, Tensor
 
 
-def _logaddexp(a: Tensor, b: Tensor) -> Tensor:
+def _logaddexp(a: Tensor, b: Tensor, zero_t: Tensor | float = 0.0) -> Tensor:
     """Compute element-wise numerically stable `log(exp(a) + exp(b))` on Tensors.
 
     Args:
         a: First log-probability Tensor.
         b: Second log-probability Tensor.
+        zero_t: Pre-allocated zero scalar or Tensor to avoid repeated IR constant nodes.
 
     Returns:
         Combined log-probability Tensor.
     """
     both_neg_inf = (a == NEG_INF) & (b == NEG_INF)
     m = maximum(a, b)
-    m_safe = where(both_neg_inf, 0.0, m)
-    diff = where(both_neg_inf, 0.0, -abs_tensor(a - b))
+    m_safe = where(both_neg_inf, zero_t, m)
+    diff = where(both_neg_inf, zero_t, -abs_tensor(a - b))
     res = m_safe + log1p(exp(diff))
     return where(both_neg_inf, NEG_INF, res)
 
@@ -79,19 +80,25 @@ def _concat_head_and_tail(head: Tensor, tail: Tensor, total_cols: int) -> Tensor
     return where(col_idx == 0, head_bcast, tail_shifted)
 
 
-def _select_time_slice(log_probs: Tensor, t: int, max_time: int) -> Tensor:
+def _select_time_slice(
+    log_probs: Tensor,
+    t: int,
+    time_grid: Tensor,
+    zero_t: Tensor,
+) -> Tensor:
     """Extract time step `t` from 3D `log_probs` `(B, T, K)` differentiably.
 
     Args:
         log_probs: 3D Tensor of shape `(B, T, K)`.
         t: Time frame index in `[0, T)`.
-        max_time: Total number of time frames `T`.
+        time_grid: Precomputed `(1, T, 1)` frame index grid Tensor.
+        zero_t: Pre-allocated zero scalar Tensor.
 
     Returns:
         2D Tensor of shape `(B, K)` for frame `t`.
     """
-    t_mask = reshape(arange(max_time), (1, max_time, 1)) == t
-    return reduce_sum(where(t_mask, log_probs, 0.0), axis=1)
+    t_mask = time_grid == t
+    return reduce_sum(where(t_mask, log_probs, zero_t), axis=1)
 
 
 def ctc_loss_with_forward_probs(
@@ -123,6 +130,8 @@ def ctc_loss_with_forward_probs(
     labels_t = asarray(labels)
     label_pad_t = asarray(label_paddings)
     log_eps_t = asarray(log_epsilon)
+    zero_t = asarray(0.0)
+    one_t = asarray(1.0)
 
     batch_size, max_time, _ = concrete_shape(logits_t)
     _, max_label_len = concrete_shape(labels_t)
@@ -132,7 +141,7 @@ def ctc_loss_with_forward_probs(
     n_plus_1_idx = expand_dims(arange(max_label_len + 1), 0)
     phi_prev = where(
         n_plus_1_idx == 0,
-        0.0,
+        zero_t,
         ones((batch_size, max_label_len + 1)) * log_eps_t,
     )
     emit_prev = ones((batch_size, max_label_len)) * log_eps_t
@@ -143,17 +152,20 @@ def ctc_loss_with_forward_probs(
         same_adj = asarray(left_lbl == right_lbl)
         col_idx_n = expand_dims(arange(max_label_len), 0)
         adj_idx = minimum(col_idx_n, max_label_len - 2)
-        same_padded = take_along_axis(where(same_adj, 1.0, 0.0), adj_idx, axis=-1)
-        repeat_flags = where(col_idx_n < (max_label_len - 1), same_padded, 0.0)
+        same_padded = take_along_axis(where(same_adj, one_t, zero_t), adj_idx, axis=-1)
+        repeat_flags = where(col_idx_n < (max_label_len - 1), same_padded, zero_t)
     else:
-        repeat_flags = ones((batch_size, max_label_len)) * 0.0
+        repeat_flags = ones((batch_size, max_label_len)) * zero_t
 
+    time_grid = reshape(arange(max_time), (1, max_time, 1))
+    non_repeat_flags = one_t - repeat_flags
     phi_steps: list[Tensor] = []
     emit_steps: list[Tensor] = []
 
     for t in range(max_time):
         pad_t = _slice_last_dim(logit_pad_t, t, t + 1)
-        lp_frame = _select_time_slice(log_probs, t, max_time)
+        unpad_t = one_t - pad_t
+        lp_frame = _select_time_slice(log_probs, t, time_grid, zero_t)
         lp_blank = _slice_last_dim(lp_frame, blank_id, blank_id + 1)
         lp_emit = take_along_axis(lp_frame, labels_t, axis=-1)
 
@@ -163,6 +175,7 @@ def ctc_loss_with_forward_probs(
         prev_phi_tail = _logaddexp(
             prev_phi_rest,
             emit_prev + log_eps_t * repeat_flags,
+            zero_t=zero_t,
         )
         if max_label_len > 1:
             prev_phi_prefix = _concat_head_and_tail(
@@ -173,12 +186,17 @@ def ctc_loss_with_forward_probs(
         else:
             prev_phi_prefix = prev_phi_head
 
-        next_emit = _logaddexp(prev_phi_prefix + lp_emit, emit_prev + lp_emit)
+        next_emit = _logaddexp(
+            prev_phi_prefix + lp_emit,
+            emit_prev + lp_emit,
+            zero_t=zero_t,
+        )
 
         next_phi_0 = prev_phi_head + lp_blank
         next_phi_tail = _logaddexp(
             prev_phi_tail + lp_blank,
-            emit_prev + lp_blank + log_eps_t * (1.0 - repeat_flags),
+            emit_prev + lp_blank + log_eps_t * non_repeat_flags,
+            zero_t=zero_t,
         )
         next_phi = _concat_head_and_tail(
             next_phi_0,
@@ -186,8 +204,8 @@ def ctc_loss_with_forward_probs(
             max_label_len + 1,
         )
 
-        emit_prev = pad_t * emit_prev + (1.0 - pad_t) * next_emit
-        phi_prev = pad_t * prev_phi_orig + (1.0 - pad_t) * next_phi
+        emit_prev = pad_t * emit_prev + unpad_t * next_emit
+        phi_prev = pad_t * prev_phi_orig + unpad_t * next_phi
         phi_steps.append(phi_prev)
         emit_steps.append(emit_prev)
 
@@ -196,6 +214,7 @@ def ctc_loss_with_forward_probs(
         last_phi_tail = _logaddexp(
             _slice_last_dim(phi_steps[-1], 1, max_label_len + 1),
             emit_steps[-1],
+            zero_t=zero_t,
         )
         last_phi = _concat_head_and_tail(
             last_phi_0,
@@ -207,10 +226,10 @@ def ctc_loss_with_forward_probs(
         emit_out = stack(emit_steps, axis=0)
     else:
         last_phi = phi_prev
-        phi_out = ones((0, batch_size, max_label_len + 1)) * 0.0
-        emit_out = ones((0, batch_size, max_label_len)) * 0.0
+        phi_out = ones((0, batch_size, max_label_len + 1)) * zero_t
+        emit_out = ones((0, batch_size, max_label_len)) * zero_t
 
-    valid_label_counts = reduce_sum(1.0 - label_pad_t, axis=-1, keepdims=True)
+    valid_label_counts = reduce_sum(one_t - label_pad_t, axis=-1, keepdims=True)
     target_indices = asarray(valid_label_counts, dtype=int)
     per_seq_loglike = squeeze(
         take_along_axis(last_phi, target_indices, axis=-1), axis=-1

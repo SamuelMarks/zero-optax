@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Union
+from typing import TypeAlias, Union
 
 import numpy as np
 import numpy.typing as npt
@@ -12,8 +12,14 @@ from ml_switcheroo_compiler.core.tensor import Tensor
 from zero_optax._tree import asarray
 from zero_optax._types import ArrayLike, PyTree
 
-FloatArray = npt.NDArray[np.float64]
-GenericArray = npt.NDArray[Union[np.float64, np.float32, np.int64, np.int32, np.bool_]]
+FloatArray: TypeAlias = npt.NDArray[np.float64]
+GenericArray: TypeAlias = Union[
+    npt.NDArray[np.float64],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.int64],
+    npt.NDArray[np.int32],
+    npt.NDArray[np.bool_],
+]
 
 
 def get_tree_item(tree: PyTree, key: str) -> Tensor:
@@ -37,7 +43,7 @@ def get_tree_item(tree: PyTree, key: str) -> Tensor:
     return val
 
 
-def to_numpy(x: ArrayLike | GenericArray) -> FloatArray:
+def to_numpy(x: GenericArray | ArrayLike) -> FloatArray:
     """Convert a `Tensor`, sequence, scalar, or NumPy array into a `float64` NumPy array.
 
     Args:
@@ -55,7 +61,7 @@ def to_numpy(x: ArrayLike | GenericArray) -> FloatArray:
 
 def numeric_grad(
     fn: Callable[[Tensor], Tensor],
-    x: ArrayLike | GenericArray,
+    x: GenericArray | ArrayLike,
     eps: float = 1e-4,
 ) -> FloatArray:
     """Compute central finite-difference numerical gradients of scalar function `fn`.
@@ -87,8 +93,8 @@ def numeric_grad(
 
 
 def assert_allclose_optax(
-    a: ArrayLike | GenericArray,
-    b: ArrayLike | GenericArray,
+    a: GenericArray | ArrayLike,
+    b: GenericArray | ArrayLike,
     rtol: float = 1e-5,
     atol: float = 1e-5,
 ) -> None:

@@ -6,9 +6,9 @@ import ast
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TypedDict
 
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict
 
 
 class _FileCoveragePayload(TypedDict, total=False):

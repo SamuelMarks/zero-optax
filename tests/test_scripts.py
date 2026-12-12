@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from ml_ecosystem_snapshots.errors import SnapshotEnvelopeFault
 from ml_switcheroo_ir import Invalid, NonEmpty
+from pydantic import TypeAdapter
 
 import zero_optax
 from scripts import (
@@ -626,3 +627,15 @@ def test_check_function_coverage_script(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert check_function_coverage.main([str(full_cov), str(mod_a)]) == 0
+
+    with patch(
+        "pydantic._internal._generate_schema._SUPPORTS_TYPEDDICT",
+        new=False,
+    ):
+        legacy_py_adapter: TypeAdapter[
+            check_function_coverage._CoverageReportPayload
+        ] = TypeAdapter(check_function_coverage._CoverageReportPayload)
+        validated = legacy_py_adapter.validate_json(
+            full_cov.read_text(encoding="utf-8")
+        )
+        assert mod_a.as_posix() in validated.get("files", {})

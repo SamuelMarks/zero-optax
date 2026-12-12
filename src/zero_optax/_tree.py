@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypeGuard, Union
 
 from ml_switcheroo_compiler import ops
 from ml_switcheroo_compiler.core.dtype import DType
 from ml_switcheroo_compiler.core.tensor import Tensor, ensure_tensor
-from ml_switcheroo_compiler.ops.base import emit_ir_node
+from ml_switcheroo_compiler.ir.core import ensure_attr_val
 from ml_switcheroo_compiler.ops.shape import indexing
 from ml_switcheroo_compiler.ops.shape import reshape as shape_reshape
 from ml_switcheroo_compiler.ops.unary.special import Cast as CastDTypeOp
@@ -27,7 +28,7 @@ from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
 from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import (
     VJPRuleCallable,
 )
-from ml_switcheroo_ir import LogicalGraph, LogicalNode, SymNode
+from ml_switcheroo_ir import AttributeValue, LogicalGraph, LogicalNode, SymNode
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
 from zero_jax.numpy import ndarray as JaxArray
 
@@ -97,6 +98,37 @@ def concrete_shape(t: Tensor | ShapeDtypeProtocol) -> tuple[int, ...]:
 
 INF: float = float("inf")
 NEG_INF: float = float("-inf")
+_VJP_NODE_COUNTER: itertools.count[int] = itertools.count(1)
+
+
+def emit_ir_node(
+    graph: LogicalGraph,
+    op_type: str,
+    inputs: list[str],
+    shape_metadata: tuple[int, ...],
+    attributes: Mapping[str, AttributeValue],
+) -> str:
+    """Emit a deterministic, collision-free backward IR node into `graph`.
+
+    Args:
+        graph: Active backward `LogicalGraph` being constructed.
+        op_type: Canonical IR operation type identifier.
+        inputs: Ordered list of input node identifier strings.
+        shape_metadata: Concrete output shape tuple.
+        attributes: Mapping of IR node attributes.
+
+    Returns:
+        Unique monotonically numbered node identifier string.
+    """
+    nid = f"{op_type.lower()}_vjp_{len(graph.nodes)}_{next(_VJP_NODE_COUNTER)}"
+    graph.nodes[nid] = LogicalNode(
+        id=nid,
+        op_type=op_type,
+        inputs=list(inputs),
+        shape_metadata=shape_metadata,
+        attributes={str(k): ensure_attr_val(v) for k, v in attributes.items()},
+    )
+    return nid
 
 
 def _extract_node_shape(
