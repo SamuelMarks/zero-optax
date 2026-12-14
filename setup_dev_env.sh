@@ -11,7 +11,7 @@ fi
 pip install "cdd @ git+https://github.com/offscale/cdd-python.git@master" || pip install -e ../cdd-python
 pip install "pydantic>=2.0" "build>=1.0.0" "hatchling>=1.0.0" "hatch-requirements-txt>=0.4.0"
 pip install --no-deps "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" || pip install --no-deps -e ../ml-ecosystem-snapshots
-pip install --no-deps -e ../zero-jax
-pip install --no-deps -e ../zero-chex
+pip install --no-deps "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" || pip install --no-deps -e ../zero-jax
+pip install --no-deps "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl" || pip install --no-deps -e ../zero-chex
 pip install --no-deps -e .
 echo "Done!"

@@ -3,76 +3,76 @@ repos:
     hooks:
       - id: ruff-format
         name: Ruff Format
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff format .'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec ruff format .'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: ruff-check
         name: Ruff Check (Fix)
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec ruff check --fix .'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec ruff check --fix .'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: lint-typing-and-docs
         name: Lint Typing and Docs
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/lint_typing_and_docs.py'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/lint_typing_and_docs.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: mypy
         name: Run Mypy
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" MYPYPATH=src:../zero-jax/src:../zero-chex/src exec mypy src scripts tests'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" MYPYPATH=src exec mypy src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: interrogate
         name: Check Docstring Coverage
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec interrogate -vv --fail-under=100 src scripts tests'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec interrogate -vv --fail-under=100 src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: pytest-coverage
         name: Run Pytest Coverage
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=src:../zero-jax/src:../zero-chex/src exec pytest --cov=src/zero_optax --cov=scripts --cov-branch --cov-report=json --cov-report=term-missing --cov-fail-under=100'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=src exec pytest --cov=src/zero_optax --cov=scripts --cov-branch --cov-report=json --cov-report=term-missing --cov-fail-under=100'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-function-coverage
         name: Check 100% Function Coverage
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_function_coverage.py coverage.json src/zero_optax scripts'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_function_coverage.py coverage.json src/zero_optax scripts'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: update-badges
         name: Update Coverage Shields
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/update_badges.py'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/update_badges.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-deps
         name: Check 3rd-party dependencies
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_deps.py'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_deps.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-api-compliance
         name: Check API Conformance
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=src:../zero-jax/src:../zero-chex/src exec python3 scripts/check_compliance.py'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" PYTHONPATH=src exec python3 scripts/check_compliance.py'
         language: system
         files: ^(SEMANTIC_PLAN\.md|TODO_PLAN\.md|scripts/check_compliance\.py|src/.*\.py)$
         pass_filenames: false
 
       - id: build
         name: Build Package
-        entry: sh -c 'PATH="$PWD/.venv/bin:../zero-jax/.venv/bin:$HOME/.local/bin:$PATH" exec python3 -m build --no-isolation'
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 -m build --no-isolation'
         language: system
         pass_filenames: false

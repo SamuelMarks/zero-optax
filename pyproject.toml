@@ -36,8 +36,6 @@ force-include = { "requirements.txt" = "requirements.txt", "requirements-dev.txt
 [tool.pytest.ini_options]
 pythonpath = [
     "src",
-    "../zero-jax/src",
-    "../zero-chex/src",
 ]
 addopts = "--cov=src/zero_optax --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100"
 
@@ -55,8 +53,6 @@ convention = "google"
 python_version = "3.10"
 mypy_path = [
     "src",
-    "../zero-jax/src",
-    "../zero-chex/src",
 ]
 strict = true
 follow_imports = "silent"

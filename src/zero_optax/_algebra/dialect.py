@@ -43,8 +43,12 @@ from ml_switcheroo_ir import (
     Validation,
 )
 from zero_jax import Device as JaxDevice
-from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
+from zero_jax._algebra.dialect import (
+    ZERO_JAX_TENSOR_ISO as _RAW_ZERO_JAX_TENSOR_ISO,
+)
 from zero_jax.numpy import ndarray as JaxArray
+
+ZERO_JAX_TENSOR_ISO: CheckedIso[JaxArray, Tensor] = _RAW_ZERO_JAX_TENSOR_ISO
 
 _CANONICAL_OPTAX_DTYPE_MAP: dict[str, CompilerDType] = {
     "float64": CompilerDType.float64,

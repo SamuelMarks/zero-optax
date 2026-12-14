@@ -10,7 +10,7 @@
 [![Doc Coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen.svg)](#)
 [![API Compliance](https://img.shields.io/badge/api_compliance-100%25-brightgreen.svg)](#)
 
-A clean implementation of the [optax](https://github.com/google-deepmind/optax) API with **strictly zero heavy external dependencies** (relying solely on the [Python Standard Library](https://docs.python.org/3/library/), `ml-switcheroo-ir` `v0.0.9`, `ml-switcheroo-compiler` `v0.0.4`, `zero-jax`, and `zero-chex`).
+A clean implementation of the [optax](https://github.com/google-deepmind/optax) API with **strictly zero heavy external dependencies** (relying solely on the [Python Standard Library](https://docs.python.org/3/library/), `ml-switcheroo-ir` `v0.0.9`, `ml-switcheroo-compiler` `v0.0.4`, `zero-jax` `v0.12.1`, and `zero-chex` `v0.1.92`).
 
 Targeting API snapshot version: **0.2.9** (verified via `ml-ecosystem-snapshots` `v0.0.9`).
 

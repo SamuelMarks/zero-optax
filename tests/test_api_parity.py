@@ -187,7 +187,37 @@ def test_version_and_packaging_configuration() -> None:
     ):
         req_path = repo_root / req_name
         assert req_path.is_file(), f"Missing {req_name}"
-        assert req_path.read_text(encoding="utf-8").strip() != ""
+        req_content = req_path.read_text(encoding="utf-8")
+        assert req_content.strip() != ""
+        assert "git+https://github.com/SamuelMarks/zero" not in req_content
+
+    runtime_reqs = [
+        line.strip()
+        for line in (repo_root / "requirements.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    expected_zero_jax = (
+        "zero-jax @ https://github.com/SamuelMarks/zero-jax/"
+        "releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
+    )
+    expected_zero_chex = (
+        "zero-chex @ https://github.com/SamuelMarks/zero-chex/"
+        "releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl"
+    )
+    assert expected_zero_jax in runtime_reqs
+    assert expected_zero_chex in runtime_reqs
+    zero_req_names = {
+        line.split("@", 1)[0].strip()
+        for line in runtime_reqs
+        if line.strip().startswith("zero-")
+    }
+    assert zero_req_names == {"zero-jax", "zero-chex"}
+
+    installed_requires = importlib.metadata.requires("zero_optax") or []
+    assert expected_zero_jax in installed_requires
+    assert expected_zero_chex in installed_requires
 
     workflows_dir = repo_root / ".github" / "workflows"
     workflow_files = sorted(
@@ -199,3 +229,8 @@ def test_version_and_packaging_configuration() -> None:
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "-py3-none-any.whl" in ci_text
     assert "gh release" in ci_text
+    assert expected_zero_jax in ci_text
+    assert expected_zero_chex in ci_text
+    assert "repository: SamuelMarks/zero-" not in ci_text
+    assert "../zero-jax" not in ci_text
+    assert "../zero-chex" not in ci_text
