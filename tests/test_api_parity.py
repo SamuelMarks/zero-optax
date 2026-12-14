@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import inspect
 import json
+import re
 from pathlib import Path
 from types import FunctionType, ModuleType
 
+import optax
 import pytest
 
 import zero_optax
@@ -153,3 +156,46 @@ def test_api_parity_local_snapshot() -> None:
 
     if mismatches:
         pytest.fail("API Parity Mismatches found: " + "; ".join(mismatches))
+
+
+def test_version_and_packaging_configuration() -> None:
+    """Verify `__version__`, dynamic `pyproject.toml` metadata, requirements files, and singular `ci.yml`."""
+    repo_root = Path(__file__).resolve().parent.parent
+    assert zero_optax.__version__ == "0.2.9"
+    assert zero_optax.__version__ == optax.__version__
+    assert importlib.metadata.version("zero_optax") == zero_optax.__version__
+
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert not re.search(r"^\s*version\s*=", pyproject_text, flags=re.MULTILINE)
+    assert "[project.optional-dependencies]" not in pyproject_text
+    assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in (
+        pyproject_text
+    )
+    assert "[tool.hatch.version]" in pyproject_text
+    assert 'path = "src/zero_optax/__init__.py"' in pyproject_text
+    assert "[tool.hatch.metadata.hooks.requirements_txt]" in pyproject_text
+    assert (
+        "[tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]"
+        in pyproject_text
+    )
+
+    for req_name in (
+        "requirements.txt",
+        "requirements-dev.txt",
+        "requirements-test.txt",
+        "requirements-reference.txt",
+    ):
+        req_path = repo_root / req_name
+        assert req_path.is_file(), f"Missing {req_name}"
+        assert req_path.read_text(encoding="utf-8").strip() != ""
+
+    workflows_dir = repo_root / ".github" / "workflows"
+    workflow_files = sorted(
+        p.name for p in workflows_dir.iterdir() if p.suffix in (".yml", ".yaml")
+    )
+    assert workflow_files == ["ci.yml"]
+    ci_text = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
+    assert "'v*'" in ci_text or '"v*"' in ci_text
+    assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
+    assert "-py3-none-any.whl" in ci_text
+    assert "gh release" in ci_text

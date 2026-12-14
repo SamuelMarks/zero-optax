@@ -247,6 +247,8 @@ from zero_optax.wrappers import (
 
 register_all_opt_states()
 
+__version__: str = "0.2.9"
+
 __all__ = [
     "AdaBeliefState",
     "AdagradState",

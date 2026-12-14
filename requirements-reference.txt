@@ -1,0 +1,6 @@
+absl-py
+chex
+jax
+jaxlib
+numpy
+optax

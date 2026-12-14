@@ -4,40 +4,34 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero_optax"
-version = "0.2.9"
 description = "A clean implementation of optax API"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0 OR MIT" }
 authors = [{ name = "Samuel Marks", email = "samuelmarks@gmail.com" }]
-dynamic = ["dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
 
-[project.optional-dependencies]
-test = [
-    "pytest>=7.0",
-    "pytest-cov>=4.0",
-    "mypy>=1.8.0",
-    "ruff>=0.4.0",
-    "interrogate>=1.7.0",
-    "build>=1.0.0",
-    "hatchling>=1.0.0",
-    "hatch-requirements-txt>=0.4.0",
-    "pydantic>=2.0",
-    "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl",
-]
-reference = [
-    "chex",
-    "jax",
-    "jaxlib",
-    "absl-py",
-    "numpy",
-    "optax",
-]
+[tool.hatch.version]
+path = "src/zero_optax/__init__.py"
+pattern = '^__version__(?:\s*:\s*str)?\s*=\s*"(?P<version>[^"]+)"$'
 
 [tool.hatch.metadata]
 allow-direct-references = true
 
 [tool.hatch.metadata.hooks.requirements_txt]
 files = ["requirements.txt"]
+
+[tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
+dev = ["requirements-dev.txt", "requirements-test.txt", "requirements-reference.txt"]
+test = ["requirements-test.txt", "requirements-reference.txt"]
+reference = ["requirements-reference.txt"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zero_optax"]
+dev-mode-dirs = ["src"]
+
+[tool.hatch.build.targets.sdist]
+force-include = { "requirements.txt" = "requirements.txt", "requirements-dev.txt" = "requirements-dev.txt", "requirements-test.txt" = "requirements-test.txt", "requirements-reference.txt" = "requirements-reference.txt" }
 
 [tool.pytest.ini_options]
 pythonpath = [

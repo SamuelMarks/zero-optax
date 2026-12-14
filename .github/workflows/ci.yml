@@ -2,8 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [ master ]
-
+    branches:
+      - master
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - master
+      - main
 
 permissions:
   contents: write
@@ -59,7 +66,7 @@ jobs:
           "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
         pip install --no-deps -e ../zero-jax
         pip install --no-deps -e ../zero-chex
-        pip install -r requirements-test.txt
+        pip install -r requirements-dev.txt
         pip install --no-deps -e .
 
     - name: Check 3rd-party imports
@@ -102,3 +109,34 @@ jobs:
 
     - name: Build Package
       run: python -m build
+
+  release:
+    name: Release Universal Wheel
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+
+    - name: Build Universal Wheel
+      run: |
+        python -m pip install --upgrade pip build hatchling hatch-requirements-txt
+        python -m build --wheel --no-isolation
+        ls -la dist/*-py3-none-any.whl
+
+    - name: Attach Universal Wheel to GitHub Release
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+          gh release upload "${GITHUB_REF_NAME}" dist/*-py3-none-any.whl --clobber --repo "${GITHUB_REPOSITORY}"
+        else
+          gh release create "${GITHUB_REF_NAME}" dist/*-py3-none-any.whl --title "${GITHUB_REF_NAME}" --generate-notes --repo "${GITHUB_REPOSITORY}"
+        fi

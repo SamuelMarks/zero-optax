@@ -1,0 +1,7 @@
+-r requirements-test.txt
+build>=1.0.0
+hatch-requirements-txt>=0.4.0
+hatchling>=1.0.0
+interrogate>=1.7.0
+mypy>=1.8.0
+ruff>=0.4.0
