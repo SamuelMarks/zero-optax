@@ -135,16 +135,22 @@ def _extract_node_shape(
     graph: LogicalGraph,
     node_id: str,
 ) -> tuple[int, ...]:
-    """Extract static tuple shape metadata from a node in `graph`.
+    """Extract static tuple shape metadata from a node or input spec in `graph`.
 
     Args:
         graph: Active logical IR graph.
-        node_id: Identifier of the node to inspect.
+        node_id: Identifier of the node or graph input to inspect.
 
     Returns:
         Tuple of integer dimensions.
     """
-    raw_shape = graph.nodes[node_id].shape_metadata
+    matched_node = graph.nodes.get(node_id)
+    in_spec = graph.input_specs.get(node_id)
+    raw_shape = (
+        matched_node.shape_metadata
+        if matched_node is not None
+        else (in_spec.shape if in_spec is not None else None)
+    )
     return (
         tuple(int(d) for d in raw_shape if isinstance(d, int))
         if isinstance(raw_shape, tuple)
@@ -169,26 +175,31 @@ def _expand_reduced_cotangent(
     Returns:
         Tuple `(expanded_cotangent_id, num_reduced_elements)`.
     """
-    axis_attr = node.attributes.get("axis")
+    raw_axis = node.attributes.get("axes", node.attributes.get("axis"))
     keepdims = bool(node.attributes.get("keepdims", False))
     cur = cotangent
     num_reduced = 1
     ndim = len(inp_shape)
-    if axis_attr is None:
+    if raw_axis is None:
         for dim in inp_shape:
             num_reduced *= max(1, dim)
     else:
-        ax_int = int(axis_attr) if isinstance(axis_attr, int) else 0
-        ax = ax_int if ax_int >= 0 else ndim + ax_int
-        num_reduced *= max(1, inp_shape[ax])
-        if not keepdims:
-            cur = emit_ir_node(
-                graph,
-                "ExpandDims",
-                [cur],
-                shape_metadata=inp_shape,
-                attributes={"axis": ax},
-            )
+        raw_seq = raw_axis if isinstance(raw_axis, (list, tuple)) else [raw_axis]
+        axes_list = sorted(
+            (int(a) if int(a) >= 0 else ndim + int(a))
+            for a in raw_seq
+            if isinstance(a, int)
+        )
+        for ax in axes_list:
+            num_reduced *= max(1, inp_shape[ax])
+            if not keepdims:
+                cur = emit_ir_node(
+                    graph,
+                    "ExpandDims",
+                    [cur],
+                    shape_metadata=inp_shape,
+                    attributes={"axis": ax},
+                )
     return cur, max(1, num_reduced)
 
 
@@ -665,28 +676,28 @@ def _expand_dims_vjp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
     cotangent: str,
-) -> tuple[str]:
-    """Compute the VJP of `ExpandDims` by squeezing the inserted dimension.
+) -> tuple[str | UnconnectedGradients, ...]:
+    """Compute the VJP of `ExpandDims` / `Unsqueeze` by reshaping back to `inp_shape`.
 
     Args:
         graph: Active backward IR graph.
-        node: Forward `ExpandDims` node.
+        node: Forward `ExpandDims` or `Unsqueeze` node.
         cotangent: Incoming cotangent node ID.
 
     Returns:
-        Single-element tuple containing the squeezed gradient node ID.
+        Tuple containing the squeezed gradient node ID and `ZERO` for any extra axes inputs.
     """
     inp_id = node.inputs[0]
     inp_shape = _extract_node_shape(graph, inp_id)
-    axis = node.attributes.get("axis", 0)
+    extra_zeros = tuple(UnconnectedGradients.ZERO for _ in node.inputs[1:])
     squeezed = emit_ir_node(
         graph,
-        "Squeeze",
+        "Reshape",
         [cotangent],
         shape_metadata=inp_shape,
-        attributes={"axis": axis},
+        attributes={"newshape": list(inp_shape)},
     )
-    return (squeezed,)
+    return (squeezed, *extra_zeros)
 
 
 def _zero_vjp_rule(
@@ -756,6 +767,7 @@ def _register_autodiff_vjp_rules() -> None:
         ("Pow", _power_vjp_rule),
         ("Reshape", _reshape_vjp_rule),
         ("ExpandDims", _expand_dims_vjp_rule),
+        ("Unsqueeze", _expand_dims_vjp_rule),
         ("Cast", _cast_vjp_rule),
     )
     for op_name, vjp_fn in unary_and_reduce_rules:
@@ -1033,7 +1045,15 @@ def where(condition: ArrayLike, x: ArrayLike, y: ArrayLike) -> Tensor:
     Returns:
         Tensor with selected elements.
     """
-    return as_tensor_obj(indexing.where(asarray(condition), asarray(x), asarray(y)))
+    x_t = asarray(x)
+    y_t = asarray(y)
+    out_t = as_tensor_obj(indexing.where(asarray(condition), x_t, y_t))
+    out_t._dtype = (
+        y_t.dtype
+        if ("float" in y_t.dtype.value and "float" not in x_t.dtype.value)
+        else x_t.dtype
+    )
+    return out_t
 
 
 def maximum(x: ArrayLike, y: ArrayLike) -> Tensor:

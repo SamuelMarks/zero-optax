@@ -1090,7 +1090,7 @@ def test_losses_zero_jax_grad_and_jit_differentiability() -> None:
         pow_const = power(clamped, 2.0)
         pow_var = power(clamped, clamped)
         sq = squeeze(reshape(v, (2, 1, 3)), axis=1)
-        casted = asarray(v, dtype="float32")
+        casted = asarray(asarray(v, dtype="float64"), dtype="float32")
         st_neg = reduce_sum(stack([v, v], axis=-1), axis=-1)
         cond_Part = where(
             asarray(v) > 0.0,
@@ -1196,3 +1196,23 @@ def test_losses_zero_jax_grad_and_jit_differentiability() -> None:
             float(asarray(jit_val).item()),
             rel_tol=1e-5,
         )
+
+    from ml_switcheroo_compiler.transforms.autodiff import grad as compiler_ir_grad
+    from ml_switcheroo_ir import DType, LogicalGraph, LogicalNode, TensorSpec
+
+    cast_fwd_graph = LogicalGraph(
+        inputs=["x_in"],
+        input_specs={"x_in": TensorSpec(shape=(), dtype=DType.float32)},
+        nodes={
+            "cast_0": LogicalNode(
+                id="cast_0",
+                op_type="Cast",
+                inputs=["x_in"],
+                shape_metadata=(),
+                attributes={"to": 11},
+            )
+        },
+        outputs=["cast_0"],
+    )
+    cast_bwd_graph = compiler_ir_grad(cast_fwd_graph, wrt=["x_in"], output_id="cast_0")
+    assert len(cast_bwd_graph.outputs) == 1
