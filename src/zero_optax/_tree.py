@@ -15,18 +15,10 @@ from ml_switcheroo_compiler.ops.shape import reshape as shape_reshape
 from ml_switcheroo_compiler.ops.unary.special import Cast as CastDTypeOp
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
-from ml_switcheroo_compiler.transforms.autodiff import (
-    _VJP_REGISTRY,
-    UnconnectedGradients,
-)
-from ml_switcheroo_compiler.transforms.autodiff_rules.autodiff_provider import (
-    get_vjp_from_data,
-)
-from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
-    register_differentiable_op_witness,
-)
+from ml_switcheroo_compiler.transforms.autodiff import UnconnectedGradients
 from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import (
     VJPRuleCallable,
+    register_vjp,
 )
 from ml_switcheroo_ir import AttributeValue, LogicalGraph, LogicalNode, SymNode
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
@@ -203,34 +195,6 @@ def _expand_reduced_cotangent(
     return cur, max(1, num_reduced)
 
 
-def _sum_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str]:
-    """Compute the VJP of `Sum` / `ReduceSum` with axis-aware dimension expansion.
-
-    Args:
-        graph: Active backward IR graph.
-        node: Forward `Sum` or `ReduceSum` node.
-        cotangent: Incoming cotangent node ID.
-
-    Returns:
-        Single-element tuple containing the broadcasted gradient node ID.
-    """
-    inp_id = node.inputs[0]
-    inp_shape = _extract_node_shape(graph, inp_id)
-    cur, _ = _expand_reduced_cotangent(graph, node, cotangent, inp_shape)
-    bcast = emit_ir_node(
-        graph,
-        "BroadcastLike",
-        [cur, inp_id],
-        shape_metadata=inp_shape,
-        attributes={"target_id": inp_id},
-    )
-    return (bcast,)
-
-
 def _mean_vjp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
@@ -358,51 +322,6 @@ def _bcast_reduce_to_input(
     return node_id
 
 
-def _where_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[UnconnectedGradients, str, str]:
-    """Compute the VJP of `Where(condition, x, y)` wrt `condition`, `x`, and `y`.
-
-    Args:
-        graph: Active backward IR graph.
-        node: Forward `Where` node.
-        cotangent: Incoming cotangent node ID.
-
-    Returns:
-        Tuple `(ZERO, grad_x, grad_y)`.
-    """
-    cond_id, x_id, y_id = node.inputs[0], node.inputs[1], node.inputs[2]
-    out_shape = _extract_node_shape(graph, node.id)
-    zero_c = emit_ir_node(
-        graph,
-        "Constant",
-        [],
-        shape_metadata=(),
-        attributes={"value": 0.0},
-    )
-    gx_raw = emit_ir_node(
-        graph,
-        "Where",
-        [cond_id, cotangent, zero_c],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    gy_raw = emit_ir_node(
-        graph,
-        "Where",
-        [cond_id, zero_c, cotangent],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    return (
-        UnconnectedGradients.ZERO,
-        _bcast_reduce_to_input(graph, gx_raw, x_id),
-        _bcast_reduce_to_input(graph, gy_raw, y_id),
-    )
-
-
 def _maximum_vjp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
@@ -505,201 +424,6 @@ def _minimum_vjp_rule(
     )
 
 
-def _power_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str, str | UnconnectedGradients]:
-    """Compute the VJP of `Power(x, y)` / `Pow(x, y)` avoiding `log(0)` when `y` is constant.
-
-    Args:
-        graph: Active backward IR graph.
-        node: Forward `Power` or `Pow` node.
-        cotangent: Incoming cotangent node ID.
-
-    Returns:
-        Tuple `(grad_x, grad_y)`.
-    """
-    x_id, y_id = node.inputs[0], node.inputs[1]
-    out_shape = _extract_node_shape(graph, node.id)
-    one_c = emit_ir_node(
-        graph,
-        "Constant",
-        [],
-        shape_metadata=(),
-        attributes={"value": 1.0},
-    )
-    y_minus_1 = emit_ir_node(
-        graph,
-        "Subtract",
-        [y_id, one_c],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    x_pow = emit_ir_node(
-        graph,
-        "Power",
-        [x_id, y_minus_1],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    y_x_pow = emit_ir_node(
-        graph,
-        "Multiply",
-        [y_id, x_pow],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    gx_raw = emit_ir_node(
-        graph,
-        "Multiply",
-        [cotangent, y_x_pow],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    gx = _bcast_reduce_to_input(graph, gx_raw, x_id)
-    y_node = graph.nodes.get(y_id)
-    if y_node is not None and y_node.op_type == "Constant":
-        return (gx, UnconnectedGradients.ZERO)
-    eps_c = emit_ir_node(
-        graph,
-        "Constant",
-        [],
-        shape_metadata=(),
-        attributes={"value": 1e-30},
-    )
-    safe_x = emit_ir_node(
-        graph,
-        "Maximum",
-        [x_id, eps_c],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    log_x = emit_ir_node(
-        graph,
-        "Log",
-        [safe_x],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    x_pow_y = emit_ir_node(
-        graph,
-        "Power",
-        [x_id, y_id],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    log_term = emit_ir_node(
-        graph,
-        "Multiply",
-        [log_x, x_pow_y],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    gy_raw = emit_ir_node(
-        graph,
-        "Multiply",
-        [cotangent, log_term],
-        shape_metadata=out_shape,
-        attributes={},
-    )
-    return (gx, _bcast_reduce_to_input(graph, gy_raw, y_id))
-
-
-def _make_bcast_binary_vjp(
-    op_name: str,
-) -> Callable[[LogicalGraph, LogicalNode, str], tuple[str, ...]]:
-    """Wrap a declarative binary VJP rule with `BroadcastReduce` on each input.
-
-    Args:
-        op_name: Canonical binary operation name (`Add`, `Subtract`, `Multiply`, `Divide`, etc.).
-
-    Returns:
-        VJP rule callable that reduces broadcasted dimensions to match each input shape.
-    """
-    base_vjp = get_vjp_from_data(op_name)
-
-    def _wrapped(
-        graph: LogicalGraph,
-        node: LogicalNode,
-        cotangent: str,
-    ) -> tuple[str, ...]:
-        """Apply `base_vjp` and reduce broadcasted dimensions to match `node.inputs`.
-
-        Args:
-            graph: Active backward IR graph.
-            node: Forward binary operation node.
-            cotangent: Incoming cotangent node ID.
-
-        Returns:
-            Tuple of shape-aligned input gradient node IDs.
-        """
-        assert base_vjp is not None
-        raw_grads = base_vjp(graph, node, cotangent)
-        return tuple(
-            _bcast_reduce_to_input(graph, str(adj_id), inp_id)
-            for adj_id, inp_id in zip(raw_grads, node.inputs)
-        )
-
-    return _wrapped
-
-
-def _reshape_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Compute the VJP of `Reshape` by reshaping `cotangent` back to the input's shape.
-
-    Args:
-        graph: Active backward IR graph.
-        node: Forward `Reshape` node.
-        cotangent: Incoming cotangent node ID.
-
-    Returns:
-        Tuple containing the reshaped gradient node ID and `ZERO` for any extra shape inputs.
-    """
-    inp_id = node.inputs[0]
-    inp_shape = _extract_node_shape(graph, inp_id)
-    extra_zeros = tuple(UnconnectedGradients.ZERO for _ in node.inputs[1:])
-    reshaped = emit_ir_node(
-        graph,
-        "Reshape",
-        [cotangent],
-        shape_metadata=inp_shape,
-        attributes={"newshape": list(inp_shape)},
-    )
-    return (reshaped, *extra_zeros)
-
-
-def _expand_dims_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Compute the VJP of `ExpandDims` / `Unsqueeze` by reshaping back to `inp_shape`.
-
-    Args:
-        graph: Active backward IR graph.
-        node: Forward `ExpandDims` or `Unsqueeze` node.
-        cotangent: Incoming cotangent node ID.
-
-    Returns:
-        Tuple containing the squeezed gradient node ID and `ZERO` for any extra axes inputs.
-    """
-    inp_id = node.inputs[0]
-    inp_shape = _extract_node_shape(graph, inp_id)
-    extra_zeros = tuple(UnconnectedGradients.ZERO for _ in node.inputs[1:])
-    squeezed = emit_ir_node(
-        graph,
-        "Reshape",
-        [cotangent],
-        shape_metadata=inp_shape,
-        attributes={"newshape": list(inp_shape)},
-    )
-    return (squeezed, *extra_zeros)
-
-
 def _zero_vjp_rule(
     graph: LogicalGraph,
     node: LogicalNode,
@@ -719,78 +443,29 @@ def _zero_vjp_rule(
     return tuple(UnconnectedGradients.ZERO for _ in node.inputs)
 
 
-def _cast_vjp_rule(
-    graph: LogicalGraph,
-    node: LogicalNode,
-    cotangent: str,
-) -> tuple[str | UnconnectedGradients, ...]:
-    """Pass `cotangent` through `Cast` during reverse-mode differentiation.
-
-    Args:
-        graph: Active backward IR graph.
-        node: Forward `Cast` node.
-        cotangent: Incoming cotangent node ID.
-
-    Returns:
-        Tuple `(cotangent, *extra_zeros)`.
-    """
-    del graph
-    return (cotangent, *(UnconnectedGradients.ZERO for _ in node.inputs[1:]))
-
-
 def _bind_vjp_witness(op_name: str, rule: VJPRuleCallable) -> None:
-    """Register `rule` in both `_VJP_REGISTRY` and `DifferentiableOpDictionary` witnesses.
+    """Idempotently register `rule` via `register_vjp(..., strict=False)` without clobbering canonical compiler VJPs.
 
     Args:
         op_name: Canonical IR operation name.
         rule: Vector-Jacobian Product rule callable.
     """
-    _VJP_REGISTRY[op_name] = rule
-    register_differentiable_op_witness(op_name, vjp_rule=rule)
+    register_vjp(op_name, strict=False)(rule)
 
 
 def _register_autodiff_vjp_rules() -> None:
-    """Register complete VJP rules and `DifferentiableOpDictionary` witnesses for `zero_jax.grad` support."""
+    """Register idempotent VJP rules for `zero_optax` ops not already in `_CANONICAL_BUILTIN_VJPS`."""
     unary_and_reduce_rules: tuple[tuple[str, VJPRuleCallable], ...] = (
-        ("Sum", _sum_vjp_rule),
-        ("ReduceSum", _sum_vjp_rule),
         ("Mean", _mean_vjp_rule),
-        ("ReduceMean", _mean_vjp_rule),
         ("Max", _extrema_vjp_rule),
-        ("ReduceMax", _extrema_vjp_rule),
         ("Min", _extrema_vjp_rule),
-        ("ReduceMin", _extrema_vjp_rule),
-        ("Where", _where_vjp_rule),
         ("Maximum", _maximum_vjp_rule),
         ("Minimum", _minimum_vjp_rule),
-        ("Power", _power_vjp_rule),
-        ("Pow", _power_vjp_rule),
-        ("Reshape", _reshape_vjp_rule),
-        ("ExpandDims", _expand_dims_vjp_rule),
-        ("Unsqueeze", _expand_dims_vjp_rule),
-        ("Cast", _cast_vjp_rule),
     )
     for op_name, vjp_fn in unary_and_reduce_rules:
         _bind_vjp_witness(op_name, vjp_fn)
-    for bin_op in (
-        "Add",
-        "Subtract",
-        "Sub",
-        "Multiply",
-        "Mul",
-        "Divide",
-        "TrueDivide",
-        "Div",
-    ):
-        _bind_vjp_witness(bin_op, _make_bcast_binary_vjp(bin_op))
     for non_diff_op in (
-        "Zeros",
-        "ZerosLike",
-        "Ones",
-        "OnesLike",
         "Full",
-        "FullLike",
-        "Arange",
         "Eye",
         "Equal",
         "NotEqual",
@@ -807,7 +482,6 @@ def _register_autodiff_vjp_rules() -> None:
         "Floor",
         "Ceil",
         "Round",
-        "Sign",
     ):
         _bind_vjp_witness(non_diff_op, _zero_vjp_rule)
 
@@ -908,12 +582,16 @@ def asarray(val: ArrayLike, dtype: DTypeLike = None) -> Tensor:
     if isinstance(val, JaxArray):
         raw_tensor = jax_array_to_compiler_tensor(val)
         if target_dtype is None or raw_tensor.dtype == target_dtype:
-            return raw_tensor
-        return as_tensor_obj(CastDTypeOp()(raw_tensor, dtype=target_dtype.value))
+            return _stamp_traced_shape(raw_tensor)
+        return _stamp_traced_shape(
+            as_tensor_obj(CastDTypeOp()(raw_tensor, dtype=target_dtype.value))
+        )
     if isinstance(val, Tensor):
         if target_dtype is None or val.dtype == target_dtype:
-            return val
-        return as_tensor_obj(CastDTypeOp()(val, dtype=target_dtype.value))
+            return _stamp_traced_shape(val)
+        return _stamp_traced_shape(
+            as_tensor_obj(CastDTypeOp()(val, dtype=target_dtype.value))
+        )
     if (
         isinstance(val, (list, tuple))
         and len(val) > 0
@@ -923,23 +601,31 @@ def asarray(val: ArrayLike, dtype: DTypeLike = None) -> Tensor:
     ):
         return stack([asarray(item, dtype=target_dtype) for item in val], axis=0)
     if isinstance(val, ArrayLikeProtocol):
-        return as_tensor_obj(
-            ops.asarray(
-                _to_raw_array_input(val.tolist()),
-                dtype=_extract_array_dtype(val, dtype),
+        return _stamp_traced_shape(
+            as_tensor_obj(
+                ops.asarray(
+                    _to_raw_array_input(val.tolist()),
+                    dtype=_extract_array_dtype(val, dtype),
+                )
             )
         )
     if isinstance(val, ToListArrayProtocol):
         flat_list: list[int | float | bool] = [
             float(x.real) if isinstance(x, complex) else x for x in val.to_list()
         ]
-        flat_tensor = as_tensor_obj(
-            ops.asarray(flat_list, dtype=_extract_array_dtype(val, dtype))
+        flat_tensor = _stamp_traced_shape(
+            as_tensor_obj(
+                ops.asarray(flat_list, dtype=_extract_array_dtype(val, dtype))
+            )
         )
-        return as_tensor_obj(
-            shape_reshape.Reshape()(flat_tensor, newshape=tuple(val.shape))
+        return _stamp_traced_shape(
+            as_tensor_obj(
+                shape_reshape.Reshape()(flat_tensor, newshape=tuple(val.shape))
+            )
         )
-    return as_tensor_obj(ops.asarray(_to_raw_array_input(val), dtype=target_dtype))
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.asarray(_to_raw_array_input(val), dtype=target_dtype))
+    )
 
 
 def zeros(shape: int | Sequence[int], dtype: DTypeLike = None) -> Tensor:
@@ -953,7 +639,9 @@ def zeros(shape: int | Sequence[int], dtype: DTypeLike = None) -> Tensor:
         Zero-initialized Tensor of the requested shape.
     """
     norm_shape: tuple[int, ...] = (shape,) if isinstance(shape, int) else tuple(shape)
-    return as_tensor_obj(ops.zeros(norm_shape, dtype=_resolve_dtype(dtype)))
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.zeros(norm_shape, dtype=_resolve_dtype(dtype)))
+    )
 
 
 def zeros_like(x: ArrayLike, dtype: DTypeLike = None) -> Tensor:
@@ -968,7 +656,9 @@ def zeros_like(x: ArrayLike, dtype: DTypeLike = None) -> Tensor:
     """
     t = asarray(x)
     target_dtype: DTypeLike = t.dtype if dtype is None else dtype
-    return as_tensor_obj(ops.zeros_like(t, dtype=_resolve_dtype(target_dtype)))
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.zeros_like(t, dtype=_resolve_dtype(target_dtype)))
+    )
 
 
 def ones(shape: int | Sequence[int], dtype: DTypeLike = None) -> Tensor:
@@ -982,7 +672,9 @@ def ones(shape: int | Sequence[int], dtype: DTypeLike = None) -> Tensor:
         One-initialized Tensor of the requested shape.
     """
     norm_shape: tuple[int, ...] = (shape,) if isinstance(shape, int) else tuple(shape)
-    return as_tensor_obj(ops.ones(norm_shape, dtype=_resolve_dtype(dtype)))
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.ones(norm_shape, dtype=_resolve_dtype(dtype)))
+    )
 
 
 def ones_like(x: ArrayLike, dtype: DTypeLike = None) -> Tensor:
@@ -997,7 +689,9 @@ def ones_like(x: ArrayLike, dtype: DTypeLike = None) -> Tensor:
     """
     t = asarray(x)
     target_dtype: DTypeLike = t.dtype if dtype is None else dtype
-    return as_tensor_obj(ops.ones_like(t, dtype=_resolve_dtype(target_dtype)))
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.ones_like(t, dtype=_resolve_dtype(target_dtype)))
+    )
 
 
 def full_like(x: ArrayLike, fill_value: float | int, dtype: DTypeLike = None) -> Tensor:
@@ -1013,8 +707,8 @@ def full_like(x: ArrayLike, fill_value: float | int, dtype: DTypeLike = None) ->
     """
     t = asarray(x)
     target_dtype: DTypeLike = t.dtype if dtype is None else dtype
-    return as_tensor_obj(
-        ops.full_like(t, fill_value, dtype=_resolve_dtype(target_dtype))
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.full_like(t, fill_value, dtype=_resolve_dtype(target_dtype)))
     )
 
 
@@ -1030,8 +724,31 @@ def arange(start: int, stop: int | None = None, step: int = 1) -> Tensor:
         1D Tensor of sequential values.
     """
     if stop is None:
-        return as_tensor_obj(ops.arange(0, start, step, dtype=DType.int32))
-    return as_tensor_obj(ops.arange(start, stop, step, dtype=DType.int32))
+        return _stamp_traced_shape(
+            as_tensor_obj(ops.arange(0, start, step, dtype=DType.int32))
+        )
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.arange(start, stop, step, dtype=DType.int32))
+    )
+
+
+def _stamp_traced_shape(out: Tensor) -> Tensor:
+    """Attach concrete `out.shape` onto the active traced `LogicalNode` when tracing.
+
+    Args:
+        out: Newly emitted compiler `Tensor`.
+
+    Returns:
+        Unmodified `out` `Tensor` with `shape_metadata` populated on its active graph node.
+    """
+    active_g = _tracer.active_graph
+    if (
+        isinstance(out.data, ProxyTensor)
+        and active_g is not None
+        and out.data.id in active_g.nodes
+    ):
+        active_g.nodes[out.data.id].shape_metadata = concrete_shape(out)
+    return out
 
 
 def where(condition: ArrayLike, x: ArrayLike, y: ArrayLike) -> Tensor:
@@ -1053,7 +770,7 @@ def where(condition: ArrayLike, x: ArrayLike, y: ArrayLike) -> Tensor:
         if ("float" in y_t.dtype.value and "float" not in x_t.dtype.value)
         else x_t.dtype
     )
-    return out_t
+    return _stamp_traced_shape(out_t)
 
 
 def maximum(x: ArrayLike, y: ArrayLike) -> Tensor:
@@ -1066,7 +783,7 @@ def maximum(x: ArrayLike, y: ArrayLike) -> Tensor:
     Returns:
         Element-wise maximum Tensor.
     """
-    return as_tensor_obj(ops.maximum(asarray(x), asarray(y)))
+    return _stamp_traced_shape(as_tensor_obj(ops.maximum(asarray(x), asarray(y))))
 
 
 def minimum(x: ArrayLike, y: ArrayLike) -> Tensor:
@@ -1079,7 +796,7 @@ def minimum(x: ArrayLike, y: ArrayLike) -> Tensor:
     Returns:
         Element-wise minimum Tensor.
     """
-    return as_tensor_obj(ops.minimum(asarray(x), asarray(y)))
+    return _stamp_traced_shape(as_tensor_obj(ops.minimum(asarray(x), asarray(y))))
 
 
 def clip(
@@ -1239,7 +956,9 @@ def concatenate(tensors: Sequence[ArrayLike], axis: int = 0) -> Tensor:
     Returns:
         Concatenated Tensor.
     """
-    return as_tensor_obj(ops.concatenate([asarray(t) for t in tensors], axis=axis))
+    t_list = [asarray(t) for t in tensors]
+    norm_ax = axis if (axis >= 0 or not t_list) else t_list[0].ndim + axis
+    return _stamp_traced_shape(as_tensor_obj(ops.concatenate(t_list, axis=norm_ax)))
 
 
 def stack(tensors: Sequence[ArrayLike], axis: int = 0) -> Tensor:
@@ -1254,17 +973,10 @@ def stack(tensors: Sequence[ArrayLike], axis: int = 0) -> Tensor:
     """
     t_list = [asarray(t) for t in tensors]
     if any(isinstance(t.data, ProxyTensor) for t in t_list) or _tracer.is_tracing:
-        expanded = [expand_dims(t, axis) for t in t_list]
-        n_items = len(expanded)
-        out_ndim = expanded[0].ndim
+        out_ndim = t_list[0].ndim + 1
         norm_ax = axis if axis >= 0 else out_ndim + axis
-        idx_shape = [1] * out_ndim
-        idx_shape[norm_ax] = n_items
-        k_idx = reshape(arange(n_items), idx_shape)
-        acc = where(k_idx == 0, expanded[0], 0.0)
-        for idx_i in range(1, n_items):
-            acc = acc + where(k_idx == idx_i, expanded[idx_i], 0.0)
-        return acc
+        expanded = [expand_dims(t, norm_ax) for t in t_list]
+        return concatenate(expanded, axis=norm_ax)
     return as_tensor_obj(ops.stack(t_list, axis=axis))
 
 
@@ -1302,18 +1014,22 @@ def reduce_sum(
         Reduced sum Tensor.
     """
     t = asarray(x)
-    if isinstance(axis, tuple) and (
-        isinstance(t.data, ProxyTensor) or _tracer.is_tracing
-    ):
-        cur = t
-        norm_axes = sorted(
-            (a if a >= 0 else t.ndim + a for a in axis),
-            reverse=not keepdims,
-        )
-        for ax in norm_axes:
-            cur = as_tensor_obj(ops.sum(cur, axis=ax, keepdims=keepdims))
-        return cur
-    return as_tensor_obj(ops.sum(t, axis=axis, keepdims=keepdims))
+    if (isinstance(t.data, ProxyTensor) or _tracer.is_tracing) and axis is not None:
+        if not keepdims:
+            return squeeze(reduce_sum(t, axis=axis, keepdims=True), axis=axis)
+        if isinstance(axis, tuple):
+            cur = t
+            for ax in sorted(a if a >= 0 else t.ndim + a for a in axis):
+                cur = _stamp_traced_shape(
+                    as_tensor_obj(ops.sum(cur, axis=ax, keepdims=True))
+                )
+            return cur
+    norm_axis: int | tuple[int, ...] | None = (
+        (t.ndim + axis if axis < 0 else axis) if isinstance(axis, int) else axis
+    )
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.sum(t, axis=norm_axis, keepdims=keepdims))
+    )
 
 
 def sum_to_Float(x: ArrayLike) -> Tensor:
@@ -1343,7 +1059,13 @@ def reduce_mean(
     Returns:
         Reduced mean Tensor.
     """
-    return as_tensor_obj(ops.mean(asarray(x), axis=axis, keepdims=keepdims))
+    t = asarray(x)
+    norm_axis: int | tuple[int, ...] | None = (
+        (t.ndim + axis if axis < 0 else axis) if isinstance(axis, int) else axis
+    )
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.mean(t, axis=norm_axis, keepdims=keepdims))
+    )
 
 
 mean_axis = reduce_mean
@@ -1364,7 +1086,13 @@ def reduce_max(
     Returns:
         Reduced maximum Tensor.
     """
-    return as_tensor_obj(ops.max(asarray(x), axis=axis, keepdims=keepdims))
+    t = asarray(x)
+    norm_axis: int | tuple[int, ...] | None = (
+        (t.ndim + axis if axis < 0 else axis) if isinstance(axis, int) else axis
+    )
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.max(t, axis=norm_axis, keepdims=keepdims))
+    )
 
 
 def reduce_min(
@@ -1382,7 +1110,27 @@ def reduce_min(
     Returns:
         Reduced minimum Tensor.
     """
-    return as_tensor_obj(ops.min(asarray(x), axis=axis, keepdims=keepdims))
+    t = asarray(x)
+    norm_axis: int | tuple[int, ...] | None = (
+        (t.ndim + axis if axis < 0 else axis) if isinstance(axis, int) else axis
+    )
+    return _stamp_traced_shape(
+        as_tensor_obj(ops.min(t, axis=norm_axis, keepdims=keepdims))
+    )
+
+
+def matmul_gram(x: ArrayLike) -> Tensor:
+    """Compute the 2D Gram similarity matrix `x @ x.T`.
+
+    Args:
+        x: 2D input tensor of shape `(B, D)`.
+
+    Returns:
+        2D similarity Tensor of shape `(B, B)`.
+    """
+    t = asarray(x)
+    t_trans = _stamp_traced_shape(as_tensor_obj(shape_reshape.Transpose()(t)))
+    return _stamp_traced_shape(as_tensor_obj(ops.matmul(t, t_trans)))
 
 
 def expand_dims(x: ArrayLike, axis: int) -> Tensor:
@@ -1395,7 +1143,9 @@ def expand_dims(x: ArrayLike, axis: int) -> Tensor:
     Returns:
         Tensor with expanded dimensions.
     """
-    return as_tensor_obj(ops.expand_dims(asarray(x), axis=axis))
+    t = asarray(x)
+    norm_ax = axis if axis >= 0 else (t.ndim + 1 + axis)
+    return _stamp_traced_shape(as_tensor_obj(ops.expand_dims(t, axis=norm_ax)))
 
 
 def squeeze(x: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Tensor:
@@ -1409,9 +1159,17 @@ def squeeze(x: ArrayLike, axis: int | tuple[int, ...] | None = None) -> Tensor:
         Squeezed Tensor.
     """
     t = asarray(x)
-    if (isinstance(t.data, ProxyTensor) or _tracer.is_tracing) and axis is not None:
-        return squeeze_axes(t, axis)
-    return as_tensor_obj(ops.squeeze(t, axis=axis))
+    if (isinstance(t.data, ProxyTensor) or _tracer.is_tracing) and isinstance(
+        axis, tuple
+    ):
+        cur = t
+        for ax in sorted((a if a >= 0 else t.ndim + a for a in axis), reverse=True):
+            cur = _stamp_traced_shape(as_tensor_obj(ops.squeeze(cur, axis=ax)))
+        return cur
+    norm_axis: int | tuple[int, ...] | None = (
+        (t.ndim + axis if axis < 0 else axis) if isinstance(axis, int) else axis
+    )
+    return _stamp_traced_shape(as_tensor_obj(ops.squeeze(t, axis=norm_axis)))
 
 
 def take_along_axis(arr: ArrayLike, indices: ArrayLike, axis: int) -> Tensor:
@@ -1439,11 +1197,15 @@ def take_along_axis(arr: ArrayLike, indices: ArrayLike, axis: int) -> Tensor:
         and 0 not in arr_t.shape
     ):
         arr_shape = concrete_shape(arr_t)
+        idx_shape = concrete_shape(idx_t)
         dim_k = arr_shape[-1]
+        dim_m = idx_shape[-1]
         k_range = reshape(arange(dim_k), (1,) * ndim + (dim_k,))
         idx_exp = expand_dims(idx_t, -1)
         one_hot = idx_exp == k_range
-        arr_exp = expand_dims(arr_t, -2)
+        arr_exp = expand_dims(arr_t, ndim - 1)
+        if dim_m > 1:
+            arr_exp = concatenate([arr_exp] * dim_m, axis=ndim - 1)
         return reduce_sum(where(one_hot, arr_exp, 0.0), axis=-1)
     raw = indexing.take_along_axis(arr_t, idx_t, axis=axis)
     return asarray(as_tensor_obj(raw))
@@ -1459,7 +1221,9 @@ def reshape(x: ArrayLike, newshape: Sequence[int]) -> Tensor:
     Returns:
         Reshaped Tensor.
     """
-    return as_tensor_obj(shape_reshape.Reshape()(asarray(x), newshape=tuple(newshape)))
+    return _stamp_traced_shape(
+        as_tensor_obj(shape_reshape.Reshape()(asarray(x), newshape=tuple(newshape)))
+    )
 
 
 LeafFn1 = Callable[[TensorLeaf], TensorLeaf]
@@ -1651,6 +1415,8 @@ def _apply_leaf_fn(
         and not isinstance(res, (VariableLeafProtocol, MaskedNode))
     ):
         return _replace_variable_leaf(first, res)
+    if isinstance(first, JaxArray) and isinstance(res, Tensor):
+        return JaxArray.from_compiler_tensor(res)
     return res
 
 

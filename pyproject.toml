@@ -44,7 +44,7 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "ANN", "D", "RUF"]
-ignore = ["E501", "B905", "UP007"]
+ignore = ["E501", "B905", "UP007", "D418"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

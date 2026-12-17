@@ -10,6 +10,7 @@ from zero_optax._tree import (
     concrete_shape,
     expand_dims,
     logsumexp,
+    matmul_gram,
     maximum,
     reduce_sum,
     reshape,
@@ -96,7 +97,7 @@ def ntxent(
     temp_t = asarray(temperature)
 
     normed = emb_2d / safe_norm(emb_2d, 1e-6, axis=-1, keepdims=True)
-    sims = reduce_sum(expand_dims(normed, 1) * expand_dims(normed, 0), axis=-1) / temp_t
+    sims = matmul_gram(normed) / temp_t
 
     idx = arange(batch_size)
     eye_mask = expand_dims(idx, 1) == expand_dims(idx, 0)

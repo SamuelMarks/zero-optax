@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Generic, NamedTuple, Protocol, TypeGuard, TypeVar, Union
+from typing import Generic, NamedTuple, Protocol, TypeGuard, TypeVar, Union, overload
 
 from zero_jax import tree_util as jax_tree_util
+from zero_jax.numpy import ndarray as JaxArray
 
 from zero_optax._algebra.errors import (
     PyTreeStructureDomainFault,
@@ -262,6 +263,8 @@ class ScaleState(NamedTuple):
 OptState = PyTree
 
 StateT_co = TypeVar("StateT_co", bound=OptState, covariant=True)
+_UpdatesT = TypeVar("_UpdatesT", bound=Updates)
+_LeafT = TypeVar("_LeafT", bound=PyTree)
 
 
 class TransformInitFn(Protocol[StateT_co]):
@@ -279,8 +282,8 @@ class TransformInitFn(Protocol[StateT_co]):
         ...
 
 
-class TransformUpdateFn(Protocol[StateT_co]):
-    """Protocol for a callable that transforms gradients and updates optimizer state."""
+class _RawTransformUpdateFn(Protocol[StateT_co]):
+    """Internal structural protocol for raw `(updates, state, params) -> (updates, new_state)` callables."""
 
     def __call__(
         self,
@@ -301,6 +304,117 @@ class TransformUpdateFn(Protocol[StateT_co]):
         ...
 
 
+class TransformUpdateFn(Protocol[StateT_co]):
+    """Protocol for a callable that transforms gradients and updates optimizer state."""
+
+    @overload
+    def __call__(
+        self,
+        updates: dict[str, _LeafT],
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[dict[str, _LeafT], StateT_co]:
+        """Transform dictionary gradient `updates` preserving leaf type `_LeafT` and advance `state`.
+
+        Args:
+            updates: Dictionary gradient updates mapping string keys to `_LeafT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `dict[str, _LeafT]`.
+        """
+        ...
+
+    @overload
+    def __call__(
+        self,
+        updates: _UpdatesT,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[_UpdatesT, StateT_co]:
+        """Transform gradient `updates` preserving `_UpdatesT` and advance `state`.
+
+        Args:
+            updates: Gradient updates PyTree of type `_UpdatesT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `_UpdatesT`.
+        """
+        ...
+
+
+class _TypedTransformUpdateWrapper(Generic[StateT_co]):
+    """Concrete wrapper adapting a `_RawTransformUpdateFn` to `TransformUpdateFn`."""
+
+    def __init__(
+        self,
+        fn: TransformUpdateFn[StateT_co] | _RawTransformUpdateFn[StateT_co],
+    ) -> None:
+        """Initialize wrapper around raw update callable `fn`.
+
+        Args:
+            fn: Underlying update callable.
+        """
+        self._fn: _RawTransformUpdateFn[StateT_co] = fn
+
+    @overload
+    def __call__(
+        self,
+        updates: dict[str, _LeafT],
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[dict[str, _LeafT], StateT_co]:
+        """Invoke wrapped update function on a `dict[str, _LeafT]` gradient dictionary.
+
+        Args:
+            updates: Dictionary gradient updates mapping string keys to `_LeafT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `dict[str, _LeafT]`.
+        """
+
+    @overload
+    def __call__(
+        self,
+        updates: _UpdatesT,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[_UpdatesT, StateT_co]:
+        """Invoke wrapped update function preserving `_UpdatesT`.
+
+        Args:
+            updates: Gradient updates PyTree of type `_UpdatesT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `_UpdatesT`.
+        """
+
+    def __call__(
+        self,
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[Updates, StateT_co]:
+        """Delegate `(updates, state, params)` to `self._fn`.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)`.
+        """
+        return self._fn(updates, state, params)
+
+
 ExtraArgValue = Union[
     PyTree,
     Callable[[Params], Union[Scalar, Tensor]],
@@ -310,8 +424,8 @@ ExtraArgValue = Union[
 ]
 
 
-class TransformUpdateExtraArgsFn(Protocol[StateT_co]):
-    """Protocol for an update function accepting extra keyword arguments."""
+class _RawTransformUpdateExtraArgsFn(Protocol[StateT_co]):
+    """Internal structural protocol for raw update functions accepting extra keyword arguments."""
 
     def __call__(
         self,
@@ -334,6 +448,128 @@ class TransformUpdateExtraArgsFn(Protocol[StateT_co]):
         ...
 
 
+class TransformUpdateExtraArgsFn(Protocol[StateT_co]):
+    """Protocol for an update function accepting extra keyword arguments."""
+
+    @overload
+    def __call__(
+        self,
+        updates: dict[str, _LeafT],
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[dict[str, _LeafT], StateT_co]:
+        """Transform dictionary gradient `updates` with optional extra keyword arguments.
+
+        Args:
+            updates: Dictionary gradient updates mapping string keys to `_LeafT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+            **extra_args: Additional keyword arguments passed to the transformation.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `dict[str, _LeafT]`.
+        """
+        ...
+
+    @overload
+    def __call__(
+        self,
+        updates: _UpdatesT,
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[_UpdatesT, StateT_co]:
+        """Transform gradient `updates` preserving `_UpdatesT` with optional extra keyword arguments.
+
+        Args:
+            updates: Gradient updates PyTree of type `_UpdatesT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+            **extra_args: Additional keyword arguments passed to the transformation.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `_UpdatesT`.
+        """
+        ...
+
+
+class _TypedTransformUpdateExtraWrapper(Generic[StateT_co]):
+    """Concrete wrapper adapting a `_RawTransformUpdateExtraArgsFn` to `TransformUpdateExtraArgsFn`."""
+
+    def __init__(
+        self,
+        fn: TransformUpdateExtraArgsFn[StateT_co]
+        | _RawTransformUpdateExtraArgsFn[StateT_co],
+    ) -> None:
+        """Initialize wrapper around raw extra-args update callable `fn`.
+
+        Args:
+            fn: Underlying extra-args update callable.
+        """
+        self._fn: _RawTransformUpdateExtraArgsFn[StateT_co] = fn
+
+    @overload
+    def __call__(
+        self,
+        updates: dict[str, _LeafT],
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[dict[str, _LeafT], StateT_co]:
+        """Invoke wrapped extra-args update function on a `dict[str, _LeafT]` gradient dictionary.
+
+        Args:
+            updates: Dictionary gradient updates mapping string keys to `_LeafT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+            **extra_args: Additional keyword arguments passed to the transformation.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `dict[str, _LeafT]`.
+        """
+
+    @overload
+    def __call__(
+        self,
+        updates: _UpdatesT,
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[_UpdatesT, StateT_co]:
+        """Invoke wrapped extra-args update function preserving `_UpdatesT`.
+
+        Args:
+            updates: Gradient updates PyTree of type `_UpdatesT`.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+            **extra_args: Additional keyword arguments passed to the transformation.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)` preserving `_UpdatesT`.
+        """
+
+    def __call__(
+        self,
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[Updates, StateT_co]:
+        """Delegate `(updates, state, params, **extra_args)` to `self._fn`.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current optimizer state.
+            params: Optional current model parameters PyTree.
+            **extra_args: Additional keyword arguments passed to the transformation.
+
+        Returns:
+            A tuple `(transformed_updates, new_state)`.
+        """
+        return self._fn(updates, state, params, **extra_args)
+
+
 class GradientTransformation(Generic[StateT_co]):
     """A pair of pure functions `(init, update)` implementing a gradient transformation.
 
@@ -349,7 +585,7 @@ class GradientTransformation(Generic[StateT_co]):
     def __init__(
         self,
         init: TransformInitFn[StateT_co],
-        update: TransformUpdateFn[StateT_co],
+        update: TransformUpdateFn[StateT_co] | _RawTransformUpdateFn[StateT_co],
         *args: PyTree,
         **kwargs: PyTree,
     ) -> None:
@@ -363,7 +599,7 @@ class GradientTransformation(Generic[StateT_co]):
         """
         del args, kwargs
         self.init = init
-        self.update = update
+        self.update = _TypedTransformUpdateWrapper(update)
 
     def __iter__(
         self,
@@ -378,7 +614,10 @@ class GradientTransformation(Generic[StateT_co]):
 
 
 def _is_init_fn(
-    fn: TransformUpdateExtraArgsFn[StateT_co] | TransformInitFn[StateT_co] | PyTree,
+    fn: TransformUpdateExtraArgsFn[StateT_co]
+    | _RawTransformUpdateExtraArgsFn[StateT_co]
+    | TransformInitFn[StateT_co]
+    | PyTree,
     has_second_callable: bool,
 ) -> TypeGuard[TransformInitFn[StateT_co]]:
     """Narrow `fn` to `TransformInitFn[StateT_co]` when a second update callable is supplied.
@@ -394,9 +633,12 @@ def _is_init_fn(
 
 
 def _is_update_extra_fn(
-    fn: TransformUpdateExtraArgsFn[StateT_co] | TransformInitFn[StateT_co] | PyTree,
-) -> TypeGuard[TransformUpdateExtraArgsFn[StateT_co]]:
-    """Narrow `fn` to `TransformUpdateExtraArgsFn[StateT_co]` when `fn` is callable.
+    fn: TransformUpdateExtraArgsFn[StateT_co]
+    | _RawTransformUpdateExtraArgsFn[StateT_co]
+    | TransformInitFn[StateT_co]
+    | PyTree,
+) -> TypeGuard[_RawTransformUpdateExtraArgsFn[StateT_co]]:
+    """Narrow `fn` to `_RawTransformUpdateExtraArgsFn[StateT_co]` when `fn` is callable.
 
     Args:
         fn: Candidate update callable.
@@ -422,10 +664,14 @@ class GradientTransformationExtraArgs(GradientTransformation[StateT_co]):
     def __init__(
         self,
         update: TransformUpdateExtraArgsFn[StateT_co]
+        | _RawTransformUpdateExtraArgsFn[StateT_co]
         | TransformInitFn[StateT_co]
         | None = None,
-        *args: TransformUpdateExtraArgsFn[StateT_co] | PyTree,
+        *args: TransformUpdateExtraArgsFn[StateT_co]
+        | _RawTransformUpdateExtraArgsFn[StateT_co]
+        | PyTree,
         **kwargs: TransformUpdateExtraArgsFn[StateT_co]
+        | _RawTransformUpdateExtraArgsFn[StateT_co]
         | TransformInitFn[StateT_co]
         | PyTree,
     ) -> None:
@@ -441,10 +687,16 @@ class GradientTransformationExtraArgs(GradientTransformation[StateT_co]):
             TypeError: If both `init` and `update` callables are not provided.
         """
         first_fn: (
-            TransformUpdateExtraArgsFn[StateT_co] | TransformInitFn[StateT_co] | PyTree
+            TransformUpdateExtraArgsFn[StateT_co]
+            | _RawTransformUpdateExtraArgsFn[StateT_co]
+            | TransformInitFn[StateT_co]
+            | PyTree
         ) = kwargs.get("init", update)
         second_fn: (
-            TransformUpdateExtraArgsFn[StateT_co] | TransformInitFn[StateT_co] | PyTree
+            TransformUpdateExtraArgsFn[StateT_co]
+            | _RawTransformUpdateExtraArgsFn[StateT_co]
+            | TransformInitFn[StateT_co]
+            | PyTree
         ) = (
             args[0]
             if len(args) >= 1
@@ -454,7 +706,7 @@ class GradientTransformationExtraArgs(GradientTransformation[StateT_co]):
             second_fn
         ):
             self.init = first_fn
-            self.update = second_fn
+            self.update = _TypedTransformUpdateExtraWrapper(second_fn)
         else:
             raise TypeError(
                 "GradientTransformationExtraArgs requires (init, update) callables."
@@ -781,10 +1033,11 @@ def opt_state_from_state_dict(
         )
         restored_val = opt_state_from_state_dict(asarray(template.value), inner_state)
         return _replace_variable_leaf(template, restored_val)
-    if isinstance(template, Tensor) and isinstance(
+    if isinstance(template, (Tensor, JaxArray)) and isinstance(
         norm_dict,
         (
             Tensor,
+            JaxArray,
             SerializedTensorLeaf,
             int,
             float,
@@ -793,7 +1046,12 @@ def opt_state_from_state_dict(
             ToListArrayProtocol,
         ),
     ):
-        return asarray(norm_dict, dtype=template.dtype)
+        coerced = asarray(norm_dict, dtype=template.dtype)
+        return (
+            JaxArray.from_compiler_tensor(coerced)
+            if isinstance(template, JaxArray)
+            else coerced
+        )
     return norm_dict
 
 

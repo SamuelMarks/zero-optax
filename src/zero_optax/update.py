@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TypeVar, overload
 
 import zero_chex
 from zero_chex.types import PyTree as ChexPyTree
+from zero_jax.numpy import ndarray as JaxArray
 
 from zero_optax._tree import (
     _coerce_pytree_child,
@@ -57,6 +59,36 @@ def _to_chex_struct_tree(tree: PyTree) -> ChexPyTree:
     return 0
 
 
+_ParamsT = TypeVar("_ParamsT", bound=Params)
+_LeafT = TypeVar("_LeafT", bound=PyTree)
+
+
+@overload
+def apply_updates(params: dict[str, _LeafT], updates: Updates) -> dict[str, _LeafT]:
+    """Apply gradient updates to a `dict[str, _LeafT]` parameter dictionary preserving leaf type `_LeafT`.
+
+    Args:
+        params: Current dictionary model parameters mapping string keys to `_LeafT`.
+        updates: Transformed gradient updates matching `params`.
+
+    Returns:
+        Updated `dict[str, _LeafT]` parameter dictionary.
+    """
+
+
+@overload
+def apply_updates(params: _ParamsT, updates: Updates) -> _ParamsT:
+    """Apply gradient updates preserving exact parameter PyTree type `_ParamsT`.
+
+    Args:
+        params: Current model parameters PyTree.
+        updates: Transformed gradient updates PyTree matching `params`.
+
+    Returns:
+        Updated parameters PyTree matching `_ParamsT`.
+    """
+
+
 def apply_updates(params: Params, updates: Updates) -> Params:
     """Apply gradient updates to parameters by element-wise addition.
 
@@ -79,11 +111,14 @@ def apply_updates(params: Params, updates: Updates) -> Params:
             u: Update leaf.
 
         Returns:
-            Sum `p + u` as a Tensor, or `p` if either is None.
+            Sum `p + u` preserving `JaxArray` leaves when `p` is a `JaxArray`, or `p` if either is None.
         """
         if p is None or u is None:
             return p
-        return asarray(p) + asarray(u)
+        summed = asarray(p) + asarray(u)
+        return (
+            JaxArray.from_compiler_tensor(summed) if isinstance(p, JaxArray) else summed
+        )
 
     return tree_map(_add_leaf, params, updates)
 

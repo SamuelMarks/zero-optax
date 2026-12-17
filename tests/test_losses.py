@@ -1084,6 +1084,7 @@ def test_losses_zero_jax_grad_and_jit_differentiability() -> None:
         m_all = reduce_mean(v)
         m_tup = reduce_sum(v, axis=(0, 1), keepdims=False)
         m_ax = reduce_mean(v, axis=-1, keepdims=False)
+        m_keep = reduce_mean(v, axis=-1, keepdims=True)
         min_ax = reduce_min(v, axis=-1, keepdims=False)
         max_ax = reduce_max(v, axis=-1, keepdims=False)
         clamped = clip(v, 0.1, 2.5)
@@ -1102,6 +1103,7 @@ def test_losses_zero_jax_grad_and_jit_differentiability() -> None:
             m_all
             + m_tup
             + reduce_sum(m_ax + min_ax + max_ax)
+            + reduce_sum(m_keep)
             + reduce_sum(cond_Part + non_diff)
         )
 
