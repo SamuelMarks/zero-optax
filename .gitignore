@@ -167,3 +167,5 @@ cython_debug/
 *~
 .DS_Store
 coverage.json
+.report.json
+tests/optax_api_snapshot.json

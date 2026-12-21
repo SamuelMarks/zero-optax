@@ -10,7 +10,7 @@ from types import ModuleType
 from unittest.mock import patch
 
 from ml_ecosystem_snapshots.errors import SnapshotEnvelopeFault
-from ml_switcheroo_ir import Invalid, NonEmpty
+from ml_switcheroo_types import Err, Invalid, NonEmpty
 from pydantic import TypeAdapter
 
 import zero_optax
@@ -96,6 +96,33 @@ def test_check_api_compliance_and_generate_snapshot(tmp_path: Path) -> None:
     _, impl, pct, _ = check_api_compliance.compute_api_compliance(empty_mod, empty_mod)
     assert impl == 0
     assert pct == 100.0
+    _, s_impl, s_pct, _ = check_api_compliance.compute_snapshot_compliance(
+        empty_mod, snapshot_name="nonexistent_optax_v999.json"
+    )
+    assert s_impl >= 0 and s_pct >= 0.0
+    with patch.object(
+        check_api_compliance,
+        "load_op_schema_catalog",
+        return_value=Err(SnapshotEnvelopeFault(reason="no catalog")),
+    ):
+        assert (
+            check_api_compliance.get_snapshot_root_symbols(
+                "nonexistent_optax_v999.json"
+            )
+            == set()
+        )
+        assert (
+            check_api_compliance.compute_snapshot_compliance(
+                empty_mod, snapshot_name="nonexistent_optax_v999.json"
+            )[2]
+            == 100.0
+        )
+    with patch.object(
+        check_api_compliance,
+        "compute_snapshot_compliance",
+        return_value=(10, 9, 90.0, {"missing_sym"}),
+    ):
+        assert check_api_compliance.main() == 1
 
     assert (
         generate_api_snapshot.resolve_snapshot_source_module(
@@ -103,10 +130,11 @@ def test_check_api_compliance_and_generate_snapshot(tmp_path: Path) -> None:
         )
         is zero_optax
     )
-    snap_out = tmp_path / "snap.json"
-    snap = generate_api_snapshot.generate_snapshot(output_path=snap_out)
+    snap = generate_api_snapshot.generate_snapshot(source_module=zero_optax)
     assert "root" in snap
-    assert snap_out.exists()
+    assert "losses" in snap
+    snap_default = generate_api_snapshot.generate_snapshot()
+    assert "root" in snap_default
 
     custom_mod = _load_module_from_source(
         "custom_mod",
@@ -114,6 +142,9 @@ def test_check_api_compliance_and_generate_snapshot(tmp_path: Path) -> None:
             [
                 '__all__ = ["missing_symbol", "len_alias"]',
                 "len_alias = len",
+                "def sample_fn(a: int, b: tuple[int, ...] = (1,), c: int = 3) -> int:",
+                "    return a + c",
+                '__all__.append("sample_fn")',
                 "",
             ]
         ),
@@ -121,6 +152,15 @@ def test_check_api_compliance_and_generate_snapshot(tmp_path: Path) -> None:
     )
     api_custom = generate_api_snapshot.get_public_api(custom_mod)
     assert "missing_symbol" not in api_custom
+    assert api_custom["sample_fn"][1]["default"] == "<non-primitive>"
+
+    no_all_mod = _load_module_from_source(
+        "no_all_mod",
+        NL.join(["def pub_fn(x: int = 1) -> int:", "    return x", ""]),
+        tmp_path,
+    )
+    assert "pub_fn" in generate_api_snapshot.get_public_api(no_all_mod)
+    assert "losses" not in generate_api_snapshot.generate_snapshot(no_all_mod)
 
 
 def test_check_compliance_script(tmp_path: Path) -> None:
@@ -233,8 +273,54 @@ def test_check_compliance_script(tmp_path: Path) -> None:
         len(check_compliance._check_endpoint_params("optax.sgd", sample_sig, bad_specs))
         == 2
     )
+    # Extra required trailing param mismatch on function and class endpoints
+    req_two_sig = list(
+        inspect.signature(zero_optax.losses.hinge_loss).parameters.values()
+    )
+    assert (
+        len(
+            check_compliance._check_endpoint_params(
+                "optax.losses.hinge_loss",
+                req_two_sig,
+                [("predictor_outputs", "POSITIONAL_OR_KEYWORD")],
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            check_compliance._check_endpoint_params(
+                "optax.Lookahead",
+                req_two_sig,
+                [
+                    ("a", "POSITIONAL_OR_KEYWORD"),
+                    ("b", "POSITIONAL_OR_KEYWORD"),
+                    ("c", "POSITIONAL_OR_KEYWORD"),
+                ],
+                is_class_endpoint=True,
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            check_compliance._check_endpoint_params(
+                "optax.Lookahead",
+                req_two_sig,
+                [("wrong_first", "POSITIONAL_OR_KEYWORD")],
+                is_class_endpoint=True,
+            )
+        )
+        == 2
+    )
 
     assert check_compliance._hydrate_proven_snapshot(tmp_path / "no_file.json") is None
+    invalid_env_path = tmp_path / "invalid_env.json"
+    invalid_env_path.write_text(
+        json.dumps({"schema_version": "2.0.0", "categories": "not_a_dict"}),
+        encoding="utf-8",
+    )
+    assert check_compliance._hydrate_proven_snapshot(invalid_env_path) is None
     hyd_err = SnapshotEnvelopeFault(reason="synthetic hydration failure")
     with patch.object(
         check_compliance,
@@ -243,8 +329,29 @@ def test_check_compliance_script(tmp_path: Path) -> None:
     ):
         assert check_compliance._hydrate_proven_snapshot(resolved_fallback) is None
 
+    real_proven = check_compliance._hydrate_proven_snapshot(resolved_fallback)
+    assert real_proven is not None
+    assert (
+        check_compliance.audit_src_against_proven_snapshot(
+            real_proven, tmp_path / "no_such_src_dir"
+        )
+        == []
+    )
+    with patch.object(
+        check_compliance,
+        "audit_module_sources",
+        return_value=Invalid(NonEmpty(head=hyd_err)),
+    ):
+        assert len(check_compliance.audit_src_against_proven_snapshot(real_proven)) == 1
+
     with patch.object(check_compliance, "_load_target_submodules", return_value={}):
         assert len(check_compliance.verify_canonical_optax_ops()) > 0
+    with patch.object(
+        check_compliance,
+        "load_op_schema_catalog",
+        return_value=Err(hyd_err),
+    ):
+        assert check_compliance.verify_canonical_optax_ops() == []
 
     proven_payload = json.loads(resolved_fallback.read_text(encoding="utf-8"))
     assert isinstance(proven_payload, dict)

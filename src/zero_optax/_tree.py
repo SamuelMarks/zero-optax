@@ -2033,25 +2033,130 @@ def apply_mask_tree(
 def safe_norm(
     x: ArrayLike,
     min_norm: float | ArrayLike,
+    ord: int | float | str | None = None,
     axis: int | tuple[int, ...] | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Compute the L2 norm of `x` bounded below by `min_norm` for safe gradient division.
+    """Compute the vector or matrix norm of `x` bounded below by `min_norm` with finite zero-point gradients.
 
     Args:
-        x: Input tensor.
+        x: Input tensor or array-like.
         min_norm: Minimum lower bound on the returned norm.
+        ord: Optional norm order (`None`, `2`, `'fro'`, `1`, `inf`, `-inf`, or numeric `p`).
         axis: Axis or axes along which to compute the norm.
         keepdims: Whether to keep reduced dimensions as length 1.
 
     Returns:
-        Tensor of safe norms.
+        Tensor of safe norms bounded below by `min_norm`.
     """
     t = asarray(x)
     min_t = asarray(min_norm)
-    sq_sum = reduce_sum(t * t, axis=axis, keepdims=keepdims)
-    norm_val = sqrt(maximum(sq_sum, min_t * min_t))
-    return maximum(norm_val, min_t)
+
+    def _raw_norm(val: Tensor, keep: bool) -> Tensor:
+        """Compute unclipped norm of `val` for order `ord`.
+
+        Args:
+            val: Input tensor.
+            keep: Whether to retain reduced dimensions.
+
+        Returns:
+            Computed norm Tensor.
+        """
+        if ord is None or ord == 2 or ord == "fro":
+            return sqrt(reduce_sum(val * val, axis=axis, keepdims=keep))
+        if ord == 1:
+            return reduce_sum(abs_tensor(val), axis=axis, keepdims=keep)
+        if ord == "inf" or (isinstance(ord, float) and ord == INF):
+            return reduce_max(abs_tensor(val), axis=axis, keepdims=keep)
+        if ord == "-inf" or (isinstance(ord, float) and ord == NEG_INF):
+            return reduce_min(abs_tensor(val), axis=axis, keepdims=keep)
+        p_ord = float(ord)
+        return power(
+            reduce_sum(power(abs_tensor(val), p_ord), axis=axis, keepdims=keep),
+            1.0 / p_ord,
+        )
+
+    norm_kd = _raw_norm(t, True)
+    masked_x = where(norm_kd <= min_t, ones_like(t), t)
+    norm_squeezed = norm_kd if keepdims else squeeze_axes(norm_kd, axis)
+    masked_norm = _raw_norm(masked_x, keepdims)
+    return where(norm_squeezed <= min_t, min_t, masked_norm)
+
+
+def safe_root_mean_squares(
+    x: ArrayLike,
+    min_rms: float | ArrayLike,
+) -> Tensor:
+    """Compute `maximum(sqrt(mean(x ** 2)), min_rms)` with finite gradients at `0.0`.
+
+    Args:
+        x: Input tensor or array-like.
+        min_rms: Minimum lower bound on the returned root-mean-square.
+
+    Returns:
+        Scalar Tensor holding the safe root-mean-square value.
+    """
+    t = asarray(x)
+    min_t = asarray(min_rms)
+    rms = sqrt(reduce_mean(t * t))
+    masked_x = where(rms <= min_t, ones_like(t), t)
+    return where(rms <= min_t, min_t, sqrt(reduce_mean(masked_x * masked_x)))
+
+
+_DTYPE_MAX_LIMITS: dict[str, int | float] = {
+    "int8": 127,
+    "int16": 32767,
+    "int32": 2147483647,
+    "int64": 9223372036854775807,
+    "uint8": 255,
+    "uint16": 65535,
+    "uint32": 4294967295,
+    "uint64": 18446744073709551615,
+    "float16": 65504.0,
+    "bfloat16": 3.3895313892515355e38,
+    "float32": 3.4028234663852886e38,
+    "float64": 1.7976931348623157e308,
+}
+
+
+def safe_increment(count: ArrayLike) -> Tensor:
+    """Increment `count` by `1` while saturating at the maximum value of `count`'s dtype.
+
+    Args:
+        count: Integer or floating-point step counter scalar or tensor.
+
+    Returns:
+        Incremented counter Tensor saturated at the dtype maximum.
+
+    Raises:
+        ValueError: If `count` has a non-numeric (e.g. boolean) dtype.
+    """
+    c_t = (
+        asarray(count, dtype="int32")
+        if isinstance(count, int) and not isinstance(count, bool)
+        else asarray(count)
+    )
+    dt_name = c_t.dtype.value
+    if dt_name not in _DTYPE_MAX_LIMITS:
+        raise ValueError(
+            f"Cannot safely increment count with dtype {dt_name}; expected integer or floating dtype."
+        )
+    max_bound = _DTYPE_MAX_LIMITS[dt_name]
+    if dt_name in ("int64", "uint64") and not (
+        isinstance(c_t.data, ProxyTensor) or _tracer.is_tracing
+    ):
+        raw_scalar = (
+            c_t.data.tolist() if isinstance(c_t.data, ArrayLikeProtocol) else c_t.item()
+        )
+        cur_int = int(raw_scalar) if isinstance(raw_scalar, (int, float)) else 0
+        inc_int = cur_int + 1 if cur_int < int(max_bound) else int(max_bound)
+        return asarray(inc_int, dtype=dt_name)
+    max_t = asarray(max_bound, dtype=dt_name)
+    one_t = asarray(1, dtype=dt_name)
+    return asarray(where(c_t < max_t, c_t + one_t, max_t), dtype=dt_name)
+
+
+safe_int32_increment = safe_increment
 
 
 def logsumexp(
@@ -2199,7 +2304,10 @@ __all__ = [
     "reduce_sum",
     "reshape",
     "resolve_mask",
+    "safe_increment",
+    "safe_int32_increment",
     "safe_norm",
+    "safe_root_mean_squares",
     "sigmoid",
     "sign",
     "sin",

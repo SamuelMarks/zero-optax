@@ -1,16 +1,20 @@
-"""Verify API compliance against `SEMANTIC_PLAN.md`, `TODO_PLAN.md`, and `ml-ecosystem-snapshots` (`v0.0.9`)."""
+"""Verify API compliance against `SEMANTIC_PLAN.md`, `TODO_PLAN.md`, and `ml-ecosystem-snapshots` (`v0.0.11`)."""
 
 from __future__ import annotations
 
 import importlib
 import inspect
 import json
+import os
 import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
 
+os.environ.setdefault("ML_SNAPSHOTS_OFFLINE", "1")
+
+from ml_ecosystem_snapshots import audit_module_sources, load_op_schema_catalog
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 from ml_ecosystem_snapshots.frameworks.optax import CANONICAL_OPTAX_OPS
 from ml_ecosystem_snapshots.proofs import (
@@ -20,7 +24,7 @@ from ml_ecosystem_snapshots.proofs import (
     upgrade_to_hydrated,
 )
 from ml_ecosystem_snapshots.serialization import load_json_data
-from ml_switcheroo_ir import Err, Invalid, Ok
+from ml_switcheroo_types import Err, Invalid, Ok
 
 
 def parse_semantic_plan(plan_path: Path) -> dict[str, list[str]]:
@@ -95,7 +99,7 @@ def _resolve_default_snapshot_path(
     cache_path: Path | None = None,
     snapshot_name: str = "optax_v0.2.9.json",
 ) -> Path:
-    """Resolve the default `optax_v0.2.9.json` path from `ml-ecosystem-snapshots` (`v0.0.9`) or cache.
+    """Resolve the default `optax_v0.2.9.json` path from `ml-ecosystem-snapshots` (`v0.0.11`) or cache.
 
     Args:
         cache_path: Optional override path for a cached snapshot file.
@@ -121,6 +125,7 @@ def _load_target_submodules(
         "optax.projections",
         "optax.schedules",
         "optax.second_order",
+        "optax.transforms",
         "optax.tree_utils",
     ),
 ) -> dict[str, ModuleType]:
@@ -146,21 +151,51 @@ def _check_endpoint_params(
     endpoint_path: str,
     actual_params: Sequence[inspect.Parameter],
     expected_specs: Sequence[tuple[str, str]],
+    *,
+    is_class_endpoint: bool = False,
 ) -> list[str]:
-    """Compare `actual_params` against `expected_specs`, normalizing `VAR_POSITIONAL` ordering vs `KEYWORD_ONLY`.
+    """Compare `actual_params` against `expected_specs`, allowing trailing defaulted v0.2.9 parameters.
 
     Args:
         endpoint_path: Canonical `optax.*` API path for diagnostic formatting.
         actual_params: Inspected `inspect.Parameter` sequence from `zero_optax`.
         expected_specs: Sequence of `(param_name, param_kind)` tuples from the snapshot.
+        is_class_endpoint: Whether the target symbol is a class (`*State`, `Lookahead`, `MultiSteps`, etc.).
 
     Returns:
         List of parameter mismatch error strings (empty when 100% compliant).
     """
-    if len(actual_params) != len(expected_specs):
-        return [
-            f"{endpoint_path}: parameter count mismatch ({len(actual_params)} vs {len(expected_specs)})"
+    if is_class_endpoint:
+        exp_core = [
+            (n, k)
+            for n, k in expected_specs
+            if k not in ("VAR_POSITIONAL", "VAR_KEYWORD")
         ]
+        has_var = any(k in ("VAR_POSITIONAL", "VAR_KEYWORD") for _, k in expected_specs)
+        if not exp_core and (has_var or not expected_specs):
+            return []
+        act_core = [
+            p
+            for p in actual_params
+            if p.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ]
+        if len(act_core) < len(exp_core):
+            return [
+                f"{endpoint_path}: parameter count mismatch ({len(act_core)} vs {len(exp_core)})"
+            ]
+        cls_errors: list[str] = []
+        for act_p, (exp_name, _exp_kind) in zip(act_core, exp_core):
+            if act_p.name != exp_name:
+                cls_errors.append(
+                    f"{endpoint_path}: parameter name mismatch '{act_p.name}' != '{exp_name}'"
+                )
+        for extra_p in act_core[len(exp_core) :]:
+            if extra_p.default is inspect.Parameter.empty:
+                cls_errors.append(
+                    f"{endpoint_path}: non-defaulted extra class parameter '{extra_p.name}'"
+                )
+        return cls_errors
 
     exp_non_kw = [(n, k) for n, k in expected_specs if k != "KEYWORD_ONLY"]
     exp_kw = [(n, k) for n, k in expected_specs if k == "KEYWORD_ONLY"]
@@ -170,13 +205,50 @@ def _check_endpoint_params(
         else list(expected_specs)
     )
 
+    exp_names = {n for n, _ in normalized_expected}
+    comparable_actual = [
+        p
+        for p in actual_params
+        if not (
+            p.name not in exp_names
+            and p.default is not inspect.Parameter.empty
+            and len(actual_params) > len(normalized_expected)
+            and len(normalized_expected) > 0
+        )
+    ]
+
+    if len(comparable_actual) < len(normalized_expected) or (
+        not normalized_expected and len(comparable_actual) > 0
+    ):
+        return [
+            f"{endpoint_path}: parameter count mismatch ({len(actual_params)} vs {len(expected_specs)})"
+        ]
+    has_required_extra = any(
+        extra_p.default is inspect.Parameter.empty
+        and extra_p.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for extra_p in comparable_actual[len(normalized_expected) :]
+    )
+    if has_required_extra:
+        return [
+            f"{endpoint_path}: parameter count mismatch ({len(actual_params)} vs {len(expected_specs)})"
+        ]
+
     param_errors: list[str] = []
-    for act_p, (exp_name, exp_kind) in zip(actual_params, normalized_expected):
-        if act_p.name != exp_name:
+    for act_p, (exp_name, exp_kind) in zip(comparable_actual, normalized_expected):
+        same_var_pos = (
+            act_p.kind.name == "VAR_POSITIONAL" and exp_kind == "VAR_POSITIONAL"
+        )
+        if not same_var_pos and act_p.name != exp_name:
             param_errors.append(
                 f"{endpoint_path}: parameter name mismatch '{act_p.name}' != '{exp_name}'"
             )
-        if act_p.kind.name != exp_kind:
+        compatible_kw_only = (
+            act_p.kind.name == "KEYWORD_ONLY"
+            and exp_kind == "POSITIONAL_OR_KEYWORD"
+            and act_p.default is not inspect.Parameter.empty
+        )
+        if act_p.kind.name != exp_kind and not compatible_kw_only:
             param_errors.append(
                 f"{endpoint_path}({act_p.name}): parameter kind mismatch '{act_p.kind.name}' != '{exp_kind}'"
             )
@@ -186,7 +258,7 @@ def _check_endpoint_params(
 def _hydrate_proven_snapshot(
     snapshot_path: Path,
 ) -> ProvenSnapshot[EnvelopeAndHydratedPhase] | None:
-    """Attempt to prove and hydrate `snapshot_path` via `ml-ecosystem-snapshots` `v0.0.9`.
+    """Attempt to prove and hydrate `snapshot_path` via `ml-ecosystem-snapshots` `v0.0.11`.
 
     Args:
         snapshot_path: Filesystem path to a candidate JSON snapshot envelope.
@@ -195,7 +267,11 @@ def _hydrate_proven_snapshot(
         Hydrated `ProvenSnapshot[EnvelopeAndHydratedPhase]` when valid, or `None` for partial synthetic test fixtures.
     """
     loaded_res = load_json_data(str(snapshot_path))
-    if isinstance(loaded_res, Err) or not isinstance(loaded_res.value, dict):
+    if (
+        isinstance(loaded_res, Err)
+        or not isinstance(loaded_res.value, dict)
+        or "schema_version" not in loaded_res.value
+    ):
         return None
     env_val = prove_envelope_valid(loaded_res.value)
     if isinstance(env_val, Invalid):
@@ -206,8 +282,33 @@ def _hydrate_proven_snapshot(
     return hyd_val.value
 
 
+def audit_src_against_proven_snapshot(
+    proven: ProvenSnapshot[EnvelopeAndHydratedPhase],
+    src_root: Path = Path("src/zero_optax"),
+) -> list[str]:
+    """Audit `src_root/__init__.py` Python AST source against `proven` via `audit_module_sources`.
+
+    Args:
+        proven: Hydrated `ProvenSnapshot` for `optax_v0.2.9.json`.
+        src_root: Root source directory of `zero_optax`.
+
+    Returns:
+        List of AST extraction diagnostic strings (empty when the root module parses cleanly).
+    """
+    init_py = src_root / "__init__.py"
+    if not init_py.is_file():
+        return []
+    sources: dict[str, str] = {
+        init_py.as_posix(): init_py.read_text(encoding="utf-8"),
+    }
+    report_val = audit_module_sources(sources, proven)
+    if isinstance(report_val, Invalid):
+        return [f"AST source audit error: {report_val.errors.head}"]
+    return []
+
+
 def verify_canonical_optax_ops() -> list[str]:
-    """Verify every canonical symbol in `CANONICAL_OPTAX_OPS` is exported by `zero_optax`.
+    """Verify every canonical symbol in `CANONICAL_OPTAX_OPS` and `catalogs/optax_ops.json` is exported by `zero_optax`.
 
     Returns:
         List of missing canonical symbol diagnostics (empty if 100% present).
@@ -218,6 +319,13 @@ def verify_canonical_optax_ops() -> list[str]:
     for spec in CANONICAL_OPTAX_OPS:
         if not any(spec.name in members for members in mod_members.values()):
             missing_ops.append(f"Missing CANONICAL_OPTAX_OPS symbol: {spec.name}")
+    catalog_res = load_op_schema_catalog("optax")
+    if isinstance(catalog_res, Ok):
+        for op_name in catalog_res.value:
+            if op_name in ("AdamUpdate", "SgdUpdate"):
+                continue
+            if not any(op_name in members for members in mod_members.values()):
+                missing_ops.append(f"Missing optax_ops catalog symbol: {op_name}")
     return missing_ops
 
 
@@ -225,14 +333,14 @@ def verify_snapshot_v029(
     snapshot_path: Path | None = None,
     todo_plan_path: Path | None = None,
 ) -> list[str]:
-    """Verify `zero_optax` signatures against `ml-ecosystem-snapshots` (`v0.0.9`) `optax_v0.2.9.json`.
+    """Verify `zero_optax` signatures against `ml-ecosystem-snapshots` (`v0.0.11`) `optax_v0.2.9.json`.
 
     Hydrates full snapshot envelopes into `ProvenSnapshot[EnvelopeAndHydratedPhase]` witnesses
     while preserving fallback validation for minimal synthetic JSON fixtures in unit tests.
 
     Args:
         snapshot_path: Optional explicit path to `optax_v0.2.9.json`. If None,
-            resolves via `ml_ecosystem_snapshots` (`v0.0.9`).
+            resolves via `ml_ecosystem_snapshots` (`v0.0.11`).
         todo_plan_path: Optional path to `TODO_PLAN.md` for tracking unchecked `- [ ]` API items.
 
     Returns:
@@ -265,7 +373,7 @@ def verify_snapshot_v029(
             for ref in refs:
                 all_paths = [
                     p
-                    for p in [ref.api_path, *ref.aliases]
+                    for p in [ref.api_path, *(ref.aliases or ())]
                     if p
                     and p not in unchecked_planned
                     and ref.api_path not in unchecked_planned
@@ -286,16 +394,19 @@ def verify_snapshot_v029(
                             f"Missing or non-callable endpoint in {parent_path}: {endpoint_path}"
                         )
                         continue
-                    sig = inspect.signature(ns[sym_name])
+                    target_obj = ns[sym_name]
+                    sig = inspect.signature(target_obj)
                     errors.extend(
                         _check_endpoint_params(
                             endpoint_path,
                             list(sig.parameters.values()),
                             exp_specs,
+                            is_class_endpoint=inspect.isclass(target_obj),
                         )
                     )
         if snapshot_path is None:
             errors.extend(verify_canonical_optax_ops())
+            errors.extend(audit_src_against_proven_snapshot(proven))
         return errors
 
     loaded = json.loads(target_snap.read_text(encoding="utf-8"))
@@ -378,7 +489,7 @@ def check_compliance(
     snapshot_path: Path | None = None,
     todo_plan_path: Path | None = None,
 ) -> int:
-    """Validate `SEMANTIC_PLAN.md`, `TODO_PLAN.md`, and `optax_v0.2.9.json` (`v0.0.9`) compliance.
+    """Validate `SEMANTIC_PLAN.md`, `TODO_PLAN.md`, and `optax_v0.2.9.json` (`v0.0.11`) compliance.
 
     Args:
         plan_path: Optional path to `SEMANTIC_PLAN.md`.

@@ -27,6 +27,7 @@ from zero_optax._tree import (
 )
 from zero_optax._types import Params, PyTree, Tensor, TensorLeaf, Updates
 from zero_optax.base import EmptyState, GradientTransformation, OptState
+from zero_optax.tree_utils._random import _unflatten_like
 
 
 class ClipState(NamedTuple):
@@ -386,6 +387,77 @@ def per_example_global_norm_clip(
     return tree_map(_clip_and_sum_leaf, grads), num_clipped
 
 
+def per_example_layer_norm_clip(
+    grads: PyTree,
+    global_l2_norm_clip: float,
+    uniform: bool = True,
+) -> tuple[PyTree, PyTree]:
+    """Clip per-example gradients independently per layer leaf and sum across examples.
+
+    Args:
+        grads: PyTree of batched per-layer gradients where each leaf has shape `[batch_size, ...]`.
+        global_l2_norm_clip: Overall L2 clip norm budget (`>= 0`).
+        uniform: If `True`, each of `K` layers uses `global_l2_norm_clip / sqrt(K)`; otherwise
+            `global_l2_norm_clip * sqrt(D_i / D)` proportional to per-layer parameter count.
+
+    Returns:
+        Tuple `(sum_clipped_grads_tree, num_clipped_tree)` matching the PyTree structure of `grads`.
+
+    Raises:
+        ValueError: If `global_l2_norm_clip < 0` or `grads` lacks a uniform leading batch dimension.
+    """
+    raise_optax_boundary(
+        validate_non_negative_scalar(
+            global_l2_norm_clip,
+            param_name="global_l2_norm_clip",
+            message=f"global_l2_norm_clip must be >= 0, got {global_l2_norm_clip}.",
+        )
+    )
+    raw_leaves = tree_leaves(grads)
+    tensor_leaves = [asarray(leaf) for leaf in raw_leaves if leaf is not None]
+    if not tensor_leaves:
+        return grads, grads
+    first_shape = concrete_shape(tensor_leaves[0])
+    if not first_shape or any(
+        t.ndim < 1 or concrete_shape(t)[0] != first_shape[0] for t in tensor_leaves
+    ):
+        raise ValueError(
+            "Unlike other transforms, `per_example_layer_norm_clip` expects `grads` to have a batch dimension in the 0th axis."
+        )
+    num_layers = len(tensor_leaves)
+    per_layer_sizes: list[int] = []
+    for t in tensor_leaves:
+        prod = 1
+        for dim in concrete_shape(t)[1:]:
+            prod *= dim
+        per_layer_sizes.append(prod)
+    total_params = max(1, sum(per_layer_sizes))
+
+    summed_leaves: list[TensorLeaf] = []
+    count_leaves: list[TensorLeaf] = []
+    t_idx = 0
+    for leaf in raw_leaves:
+        if leaf is None:
+            summed_leaves.append(None)
+            count_leaves.append(None)
+            continue
+        t_cur = tensor_leaves[t_idx]
+        if uniform:
+            c_i = float(global_l2_norm_clip) * ((1.0 / float(num_layers)) ** 0.5)
+        else:
+            c_i = float(global_l2_norm_clip) * (
+                (float(per_layer_sizes[t_idx]) / float(total_params)) ** 0.5
+            )
+        t_idx += 1
+        s_leaf, n_leaf = per_example_global_norm_clip(t_cur, c_i)
+        summed_leaves.append(asarray(s_leaf))
+        count_leaves.append(n_leaf)
+
+    summed_tree, _ = _unflatten_like(grads, summed_leaves, 0)
+    counts_tree, _ = _unflatten_like(grads, count_leaves, 0)
+    return summed_tree, counts_tree
+
+
 __all__ = [
     "AdaptiveGradClipState",
     "ClipByGlobalNormState",
@@ -395,4 +467,5 @@ __all__ = [
     "clip_by_block_rms",
     "clip_by_global_norm",
     "per_example_global_norm_clip",
+    "per_example_layer_norm_clip",
 ]

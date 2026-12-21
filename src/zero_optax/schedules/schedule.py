@@ -18,6 +18,7 @@ from zero_optax._tree import (
     maximum,
     minimum,
     power,
+    safe_increment,
     where,
 )
 from zero_optax._types import (
@@ -89,6 +90,108 @@ class StatefulScheduleProtocol(Protocol):
             Evaluated hyperparameter value.
         """
         ...
+
+
+StatefulSchedule = StatefulScheduleProtocol
+
+
+@dataclass(frozen=True)
+class WrappedScheduleState(_OptStateDataclassBase):
+    """State for `WrappedSchedule` holding the integer step `count`.
+
+    Attributes:
+        count: Step counter Tensor.
+    """
+
+    count: Tensor
+    _fields: tuple[str, ...] = ("count",)
+
+    def _asdict(self) -> dict[str, PyTree]:
+        """Return state fields as an ordered dictionary.
+
+        Returns:
+            Dictionary with `'count'`.
+        """
+        return {"count": self.count}
+
+    @classmethod
+    def _make(cls, iterable: Sequence[PyTree]) -> WrappedScheduleState:
+        """Construct `WrappedScheduleState` from a sequence of field values.
+
+        Args:
+            iterable: Sequence containing `(count,)`.
+
+        Returns:
+            Reconstructed `WrappedScheduleState`.
+        """
+        items = list(iterable)
+        return cls(count=_as_count_tensor(items[0]))
+
+
+class WrappedSchedule:
+    """A stateful schedule adapter wrapping a stateless `Schedule` callable."""
+
+    schedule_fn: Schedule
+
+    def __init__(self, schedule_fn: Schedule) -> None:
+        """Initialize `WrappedSchedule` around `schedule_fn`.
+
+        Args:
+            schedule_fn: Stateless `Schedule` callable `(count) -> float | Tensor`.
+        """
+        self.schedule_fn = schedule_fn
+
+    def init(self) -> WrappedScheduleState:
+        """Initialize `WrappedScheduleState(count=0)`.
+
+        Returns:
+            Initialized `WrappedScheduleState`.
+        """
+        return WrappedScheduleState(count=asarray(0, dtype="int32"))
+
+    def update(
+        self,
+        state: OptState,
+        **extra_args: float | int | str | bool | Tensor | None,
+    ) -> WrappedScheduleState:
+        """Increment `state.count` using `safe_increment`.
+
+        Args:
+            state: Current `WrappedScheduleState` (or scalar counter).
+            **extra_args: Optional extra keyword arguments (ignored).
+
+        Returns:
+            Updated `WrappedScheduleState`.
+        """
+        del extra_args
+        cur_cnt = (
+            state.count
+            if isinstance(state, WrappedScheduleState)
+            else _as_count_tensor(state)
+        )
+        return WrappedScheduleState(count=safe_increment(cur_cnt))
+
+    def __call__(
+        self,
+        state: OptState,
+        **extra_args: float | int | str | bool | Tensor | None,
+    ) -> float | int | Tensor:
+        """Evaluate `self.schedule_fn` at `state.count`.
+
+        Args:
+            state: Current `WrappedScheduleState` (or scalar counter).
+            **extra_args: Optional extra keyword arguments (ignored).
+
+        Returns:
+            Evaluated schedule value at `state.count`.
+        """
+        del extra_args
+        cur_cnt = (
+            state.count
+            if isinstance(state, WrappedScheduleState)
+            else _as_count_tensor(state)
+        )
+        return self.schedule_fn(cur_cnt)
 
 
 HyperparamArg = Union[
@@ -1321,7 +1424,10 @@ __all__ = [
     "GrainDatasetOrSampler",
     "InjectHyperparamsState",
     "InjectStatefulHyperparamsState",
+    "StatefulSchedule",
     "StatefulScheduleProtocol",
+    "WrappedSchedule",
+    "WrappedScheduleState",
     "constant_schedule",
     "cosine_decay_schedule",
     "cosine_onecycle_schedule",

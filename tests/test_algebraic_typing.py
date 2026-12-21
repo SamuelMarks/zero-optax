@@ -22,17 +22,22 @@ from ml_switcheroo_compiler.core.errors import (
 from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
 from ml_switcheroo_compiler.ops import array as compiler_array
 from ml_switcheroo_ir import (
+    LogicalGraph,
+    LogicalNode,
+)
+from ml_switcheroo_ir.validation.core import ValidationError, ValidationLevel
+from ml_switcheroo_types import (
+    DeviceType,
     Err,
     IdentifierKind,
     IdentifierParseError,
     Invalid,
-    LogicalGraph,
-    LogicalNode,
     NonEmpty,
     Ok,
+    Ordering,
     Valid,
+    tree_structure,
 )
-from ml_switcheroo_ir.validation.core import ValidationError, ValidationLevel
 from zero_chex.dataclasses import MappableDataclassMixin
 from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 from zero_jax._types import PyTree as JaxPyTree
@@ -354,6 +359,51 @@ def test_validated_newtype_identifiers_and_smart_constructors() -> None:
     assert isinstance(alg.parse_hyperparam_key(""), Err)
     assert isinstance(alg.parse_hyperparam_key("123invalid"), Err)
 
+    # Verify Tier-0 ml_switcheroo_types hyperparameter boundaries (0.0, -0.0, 1.0, negative, NaN, inf, SeedU32)
+    nn_zero = alg.validate_non_negative_scalar(-0.0)
+    assert isinstance(nn_zero, Ok) and float(nn_zero.value) == 0.0
+    assert isinstance(alg.validate_non_negative_scalar(float("inf")), Err)
+    assert isinstance(alg.parse_non_negative_float(0.0), Ok)
+    assert isinstance(alg.parse_non_negative_float(-1e-9), Err)
+    assert isinstance(alg.parse_non_negative_float(float("nan")), Err)
+    assert isinstance(alg.parse_unit_interval_float(0.0), Ok)
+    assert isinstance(alg.parse_unit_interval_float(1.0), Ok)
+    assert isinstance(alg.parse_unit_interval_float(-0.001), Err)
+    assert isinstance(alg.parse_unit_interval_float(1.001), Err)
+    assert isinstance(alg.parse_unit_interval_float(float("nan")), Err)
+    seed_ok = alg.validate_seed_u32(0)
+    assert isinstance(seed_ok, Ok) and int(seed_ok.value) == 0
+    seed_max = alg.validate_seed_u32((1 << 32) - 1)
+    assert isinstance(seed_max, Ok) and int(seed_max.value) == (1 << 32) - 1
+    assert isinstance(alg.validate_seed_u32(-1), Err)
+    assert isinstance(alg.validate_seed_u32(1 << 32), Err)
+    assert isinstance(alg.validate_seed_u32(True), Err)
+
+    # Verify Tier-0 FLOAT_{EQ,ORD,HASH}, tuple_eq/tuple_ord, TreeDef, and ScalarTangentElem witnesses
+    assert alg.FLOAT_EQ.eq(float("nan"), float("nan")) is True
+    assert alg.FLOAT_ORD.compare(0.25, 0.75) is Ordering.LT
+    assert isinstance(alg.FLOAT_HASH.hash_value(0.5), int)
+    t_eq = alg.tuple_eq(alg.FLOAT_EQ)
+    t_ord = alg.tuple_ord(alg.FLOAT_ORD)
+    assert t_eq.eq((0.0, 1.0), (0.0, 1.0)) is True
+    assert t_ord.compare((0.0, 0.5), (0.0, 1.0)) is Ordering.LT
+
+    tdef_a = tree_structure({"w": 1, "b": 2})
+    tdef_b = tree_structure({"w": 10, "b": 20})
+    assert isinstance(tdef_a, alg.TreeDef)
+    assert alg.TREE_DEF_EQ.eq(tdef_a, tdef_b) is True
+    assert isinstance(alg.TREE_DEF_HASH.hash_value(tdef_a), int)
+    assert isinstance(alg.TREE_DEF_PRETTY.render(tdef_a), str)
+
+    t_zero = alg.SCALAR_TANGENT_MONOID.empty()
+    t_sym = alg.ScalarTangentElem(kind=alg.TangentKind.VALUE, value=2.5)
+    t_comb = alg.SCALAR_TANGENT_MONOID.semigroup.combine(t_zero, t_sym)
+    assert alg.SCALAR_TANGENT_EQ.eq(t_comb, t_sym) is True
+    assert (
+        alg.ZERO_OPTAX_DIALECT_CONTRACT.state_paradigm is alg.StateParadigm.PURE_PYTREE
+    )
+    assert alg.ZERO_OPTAX_DIALECT_CONTRACT.spatial_layout is alg.SpatialLayout.NHWC
+
 
 def test_frontend_dialect_contract_laws_and_defensive_branches() -> None:
     """Verify `ZERO_OPTAX_DIALECT_CONTRACT` laws and all defensive `Err` branches in `dialect.py`."""
@@ -399,9 +449,8 @@ def test_frontend_dialect_contract_laws_and_defensive_branches() -> None:
         dialect_mod.ZERO_OPTAX_DTYPE_CODEC.decode(CompilerDType.string), Err
     )
 
-    assert isinstance(
-        dialect_mod.ZERO_OPTAX_DEVICE_CODEC.decode(CompilerDevice("cpu", -1)), Err
-    )
+    neg_dev = CompilerDevice.model_construct(device_type=DeviceType.CPU, index=-1)
+    assert isinstance(dialect_mod.ZERO_OPTAX_DEVICE_CODEC.decode(neg_dev), Err)
 
     bad_key = ensure_jax_array([1, 2, 3])
     good_key = JaxArray(compiler_array([0, 1], dtype=CompilerDType.int32))
@@ -764,3 +813,350 @@ def test_optax_v029_new_optimizers_and_lookahead_class_parity() -> None:
     u2, _ = la_cls_tx.update(z_grads, la_st, la_params)
     assert isinstance(u2, zero_optax.LookaheadParams)
     assert isinstance(la_st, _OptStateDataclassBase)
+    # Also test lookahead with plain dict Params (using LookaheadState.slow_params) and serialization round-trip
+    la_plain_st = la_cls_tx.init(z_params)
+    la_plain_u1, la_plain_st = la_cls_tx.update(z_grads, la_plain_st, z_params)
+    assert get_tree_item(la_plain_u1, "w").shape == (2,)
+    restored_la = opt_state_from_state_dict(
+        la_plain_st, opt_state_to_state_dict(la_plain_st)
+    )
+    assert isinstance(restored_la, zero_optax.LookaheadState)
+    la_plain_u2, _ = la_cls_tx.update(z_grads, restored_la, z_params)
+    assert get_tree_item(la_plain_u2, "w").shape == (2,)
+
+
+def test_optax_v029_wave06_newly_merged_apis_and_states() -> None:
+    """Test all 29 newly merged Optax `v0.2.9` APIs, state containers, and edge branches for 100% coverage."""
+    p_w = np.array([1.5, -0.5], dtype=np.float32)
+    p_b = np.array([0.25], dtype=np.float32)
+    g_w = np.array([0.3, -0.2], dtype=np.float32)
+    g_b = np.array([-0.1], dtype=np.float32)
+    z_params: dict[str, PyTree] = {"w": asarray(p_w), "b": asarray(p_b)}
+    z_grads: dict[str, PyTree] = {"w": asarray(g_w), "b": asarray(g_b)}
+    ref_params = {"w": jnp.array(p_w), "b": jnp.array(p_b)}
+    ref_grads = {"w": jnp.array(g_w), "b": jnp.array(g_b)}
+
+    # 1. safe_norm (all orders + zero min_norm), safe_root_mean_squares, safe_increment, safe_int32_increment
+    assert float(
+        zero_optax.safe_norm(asarray([0.0, 0.0]), 0.5).item()
+    ) == pytest.approx(0.5)
+    assert float(
+        zero_optax.safe_norm(asarray([3.0, -4.0]), 0.1, ord=1).item()
+    ) == pytest.approx(7.0)
+    assert float(
+        zero_optax.safe_norm(asarray([3.0, -4.0]), 0.1, ord="inf").item()
+    ) == pytest.approx(4.0)
+    assert float(
+        zero_optax.safe_norm(asarray([3.0, -4.0]), 0.1, ord=float("inf")).item()
+    ) == pytest.approx(4.0)
+    assert float(
+        zero_optax.safe_norm(asarray([3.0, -4.0]), 0.1, ord="-inf").item()
+    ) == pytest.approx(3.0)
+    assert float(
+        zero_optax.safe_norm(asarray([3.0, -4.0]), 0.1, ord=float("-inf")).item()
+    ) == pytest.approx(3.0)
+    assert float(
+        zero_optax.safe_norm(
+            asarray([[3.0, 4.0]]), 0.1, ord=3, axis=-1, keepdims=True
+        ).item()
+    ) == pytest.approx((27.0 + 64.0) ** (1.0 / 3.0), rel=1e-5)
+    assert float(
+        zero_optax.safe_root_mean_squares(asarray([0.0, 0.0]), 0.25).item()
+    ) == pytest.approx(0.25)
+    assert float(
+        zero_optax.safe_root_mean_squares(asarray([3.0, 3.0]), 0.25).item()
+    ) == pytest.approx(3.0)
+    assert int(zero_optax.safe_increment(4).item()) == 5
+    assert (
+        int(zero_optax.safe_int32_increment(asarray(2147483647, dtype="int32")).item())
+        == 2147483647
+    )
+    assert (
+        JaxArray(zero_optax.safe_increment(asarray(10, dtype="int64"))).tolist() == 11
+    )
+    assert (
+        JaxArray(
+            zero_optax.safe_increment(asarray(9223372036854775807, dtype="int64"))
+        ).tolist()
+        == 9223372036854775807
+    )
+    with pytest.raises(ValueError, match="Cannot safely increment"):
+        zero_optax.safe_increment(asarray(True, dtype="bool"))
+
+    # 2. scale_gradient & multi_normal / MultiNormalDiagFromLogScale
+    sg_dict = zero_optax.scale_gradient({"a": None, "x": asarray([2.0])}, 0.5)
+    assert isinstance(sg_dict, dict) and sg_dict["a"] is None
+
+    def _sg_loss(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
+        """Differentiate `scale_gradient` under `zero_jax.grad`.
+
+        Args:
+            *args: Positional `(x,)`.
+            **kwargs: Unused keyword arguments.
+
+        Returns:
+            Sum of scaled-gradient tensor.
+        """
+        del kwargs
+        scaled_x = zero_optax.scale_gradient(args[0], 0.25)
+        assert isinstance(scaled_x, (JaxArray, Tensor))
+        return reduce_sum(scaled_x * 2.0)
+
+    sg_grad = zero_jax.grad(_sg_loss)(ensure_jax_array([1.0, 3.0]))
+    assert_allclose_optax(sg_grad, np.array([0.5, 0.5], dtype=np.float32))
+
+    mvn = zero_optax.multi_normal(asarray([1.0, -1.0]), asarray([0.0, 0.0]))
+    assert isinstance(mvn, zero_optax.MultiNormalDiagFromLogScale)
+    assert mvn.log_scale.shape == (2,)
+    assert len(mvn.params) == 2
+    s_batch = mvn.sample(shape=(3,), key=42)
+    assert s_batch.shape == (3, 2)
+    lp_vec = mvn.log_prob(asarray([1.0, -1.0]))
+    assert lp_vec.shape == ()
+    mvn_0d = zero_optax.multi_normal(asarray(0.0), asarray(0.0))
+    assert mvn_0d.log_prob(asarray(0.0)).shape == ()
+
+    # 3. stateless_with_tree_map
+    stm = zero_optax.stateless_with_tree_map(
+        lambda u, p: asarray(u) * 2.0 if p is None else asarray(u) + asarray(p)
+    )
+    stm_st = stm.init(z_params)
+    u_with_p, _ = stm.update(z_grads, stm_st, z_params)
+    assert_allclose_optax(get_tree_item(u_with_p, "w"), p_w + g_w)
+    u_no_p, _ = stm.update({"w": asarray(g_w), "n": None}, stm_st, None)
+    assert_allclose_optax(get_tree_item(u_no_p, "w"), g_w * 2.0)
+    assert u_no_p["n"] is None
+
+    # 4. per_example_layer_norm_clip
+    empty_grads: dict[str, PyTree] = {"a": None}
+    assert zero_optax.per_example_layer_norm_clip(empty_grads, 1.0) == (
+        empty_grads,
+        empty_grads,
+    )
+    with pytest.raises(ValueError, match="batch dimension"):
+        zero_optax.per_example_layer_norm_clip({"w": asarray(1.0)}, 1.0)
+    with pytest.raises(ValueError, match="batch dimension"):
+        zero_optax.per_example_layer_norm_clip(
+            {"w": asarray([[1.0], [2.0]]), "b": asarray([[1.0]])}, 1.0
+        )
+    batched_g: dict[str, PyTree] = {
+        "w": asarray([[3.0, 4.0], [0.1, 0.2]]),
+        "b": asarray([[5.0], [0.1]]),
+        "n": None,
+    }
+    clipped_uni, counts_uni = zero_optax.per_example_layer_norm_clip(
+        batched_g, 1.0, uniform=True
+    )
+    clipped_prop, counts_prop = zero_optax.per_example_layer_norm_clip(
+        batched_g, 1.0, uniform=False
+    )
+    assert get_tree_item(clipped_uni, "w").shape == (2,)
+    assert get_tree_item(counts_uni, "w").shape == ()
+    assert get_tree_item(clipped_prop, "b").shape == (1,)
+    assert isinstance(counts_prop, dict) and counts_prop["n"] is None
+
+    # 5. adadelta, scale_by_adadelta, adan, scale_by_adan vs upstream optax==0.2.9
+    for z_tx, ref_tx in (
+        (
+            zero_optax.adadelta(
+                learning_rate=0.5, rho=0.9, eps=1e-6, weight_decay=0.01
+            ),
+            optax.adadelta(learning_rate=0.5, rho=0.9, eps=1e-6, weight_decay=0.01),
+        ),
+        (
+            zero_optax.adan(learning_rate=0.05, weight_decay=0.01),
+            optax.adan(learning_rate=0.05, weight_decay=0.01),
+        ),
+    ):
+        z_st = z_tx.init(z_params)
+        ref_st = ref_tx.init(ref_params)
+        z_p: Params = z_params
+        ref_p = ref_params
+        for _ in range(3):
+            z_u, z_st = z_tx.update(z_grads, z_st, z_p)
+            ref_u, ref_st = ref_tx.update(ref_grads, ref_st, ref_p)
+            assert_allclose_optax(
+                get_tree_item(z_u, "w"), np.asarray(ref_u["w"]), rtol=1e-4, atol=1e-5
+            )
+            assert_allclose_optax(
+                get_tree_item(z_u, "b"), np.asarray(ref_u["b"]), rtol=1e-4, atol=1e-5
+            )
+            z_p = zero_optax.apply_updates(z_p, z_u)
+            ref_p = optax.apply_updates(ref_p, ref_u)
+
+    s_ad = zero_optax.scale_by_adadelta()
+    with pytest.raises(TypeError, match="ScaleByAdaDeltaState"):
+        s_ad.update(z_grads, EmptyState())
+    none_tree: dict[str, PyTree] = {"n": None}
+    u_ad_none, _ = s_ad.update(none_tree, s_ad.init(none_tree))
+    assert u_ad_none["n"] is None
+
+    s_adan = zero_optax.scale_by_adan()
+    with pytest.raises(TypeError, match="ScaleByAdanState"):
+        s_adan.update(z_grads, EmptyState())
+    st_adan_none = s_adan.init(none_tree)
+    u_adan_none, _ = s_adan.update(none_tree, st_adan_none)
+    assert u_adan_none["n"] is None
+
+    # State aliases
+    assert zero_optax.NonNegativeParamsState is zero_optax.KeepParamsNonnegativeState
+    assert zero_optax.ScaleBySM3State is zero_optax.ScaleBySm3State
+    assert zero_optax.MultiTransformState is zero_optax.PartitionState
+    assert zero_optax.MaybeUpdateState is zero_optax.ConditionallyTransformState
+
+    # 6. power_iteration and matrix_inverse_pth_root
+    sym_mat = asarray([[4.0, 0.0], [0.0, 9.0]], dtype="float32")
+    eig_val, eig_vec = zero_optax.power_iteration(
+        sym_mat, num_iters=40, error_tolerance=1e-7
+    )
+    assert float(eig_val.item()) == pytest.approx(9.0, rel=1e-3)
+    assert asarray(eig_vec).shape == (2,)
+    eig_val_v0, _ = zero_optax.power_iteration(
+        sym_mat, v0=asarray([0.0, 1.0]), num_iters=10, error_tolerance=1e-5
+    )
+    assert float(eig_val_v0.item()) == pytest.approx(9.0, rel=1e-4)
+    _, zero_vec = zero_optax.power_iteration(
+        lambda v: v, v0=asarray([0.0, 0.0]), num_iters=3
+    )
+    assert_allclose_optax(asarray(zero_vec), np.array([0.0, 0.0], dtype=np.float32))
+    with pytest.raises(ValueError, match="v0 must be provided"):
+        zero_optax.power_iteration(lambda v: v)
+
+    inv_1x1, err_1x1 = zero_optax.matrix_inverse_pth_root(
+        asarray([[16.0]], dtype="float32"), 2
+    )
+    assert float(inv_1x1.item()) == pytest.approx(0.25, rel=1e-3)
+    assert float(err_1x1.item()) == 0.0
+
+    inv_2x2, err_2x2 = zero_optax.matrix_inverse_pth_root(
+        sym_mat, 2, num_iters=60, ridge_epsilon=1e-8, error_tolerance=1e-5
+    )
+    assert_allclose_optax(
+        inv_2x2,
+        np.array([[0.5, 0.0], [0.0, 1.0 / 3.0]], dtype=np.float32),
+        rtol=1e-2,
+        atol=1e-3,
+    )
+    assert float(err_2x2.item()) < 1e-2
+    # Odd exponent p=3 exercises binary matrix power odd/even branches and diverge guard
+    inv_p3, _ = zero_optax.matrix_inverse_pth_root(
+        asarray([[8.0, 0.0], [0.0, 27.0]], dtype="float32"), 3, num_iters=50
+    )
+    assert_allclose_optax(
+        inv_p3,
+        np.array([[0.5, 0.0], [0.0, 1.0 / 3.0]], dtype=np.float32),
+        rtol=1e-2,
+        atol=1e-3,
+    )
+    # Divergent non-PSD matrix triggers `run_step = False` fallback to `old_mat_h`
+    div_h, _ = zero_optax.matrix_inverse_pth_root(
+        asarray([[-50.0, 0.0], [0.0, 1.0]], dtype="float32"),
+        4,
+        num_iters=10,
+        ridge_epsilon=0.0,
+    )
+    assert div_h.shape == (2, 2)
+
+    # 7. apply_every, apply_if_finite, conditionally_mask, conditionally_transform, maybe_update, skip_large_updates
+    ae_tx = zero_optax.apply_every(k=2)
+    ae_st = ae_tx.init(z_params)
+    ae_restored = opt_state_from_state_dict(ae_st, opt_state_to_state_dict(ae_st))
+    assert isinstance(ae_restored, zero_optax.ApplyEvery)
+    u_ae1, ae_st = ae_tx.update(z_grads, ae_restored)
+    assert_allclose_optax(get_tree_item(u_ae1, "w"), np.zeros(2, dtype=np.float32))
+    u_ae2, ae_st = ae_tx.update(z_grads, ae_st)
+    assert_allclose_optax(get_tree_item(u_ae2, "w"), g_w * 2.0)
+    u_ae_none, _ = ae_tx.update(none_tree, ae_tx.init(none_tree))
+    assert u_ae_none["n"] is None
+    with pytest.raises(TypeError, match="ApplyEvery"):
+        ae_tx.update(z_grads, EmptyState())
+
+    aif_tx = zero_optax.apply_if_finite(
+        zero_optax.scale(-1.0), max_consecutive_errors=1
+    )
+    aif_init = aif_tx.init(z_params)
+    aif_restored = opt_state_from_state_dict(
+        aif_init, opt_state_to_state_dict(aif_init)
+    )
+    assert isinstance(aif_restored, zero_optax.ApplyIfFiniteState)
+    aif_st: zero_optax.ApplyIfFiniteState = aif_restored
+    nan_grads: dict[str, PyTree] = {
+        "w": asarray([float("nan"), 1.0]),
+        "b": asarray([0.0]),
+    }
+    u_nan1, aif_st = aif_tx.update(nan_grads, aif_st, z_params)
+    assert_allclose_optax(get_tree_item(u_nan1, "w"), np.zeros(2, dtype=np.float32))
+    assert bool(aif_st.last_finite.item()) is False
+    # 2nd consecutive NaN exceeds max_consecutive_errors=1 and accepts update
+    u_nan2, aif_st = aif_tx.update(nan_grads, aif_st, z_params)
+    assert np.isnan(float(get_tree_item(u_nan2, "w")[0].item()))
+    # Finite update resets notfinite_count
+    u_fin, aif_st = aif_tx.update(z_grads, aif_st, z_params)
+    assert int(aif_st.notfinite_count.item()) == 0
+    assert_allclose_optax(get_tree_item(u_fin, "w"), -g_w)
+    # Extra-args inner transformation branch
+    aif_extra = zero_optax.apply_if_finite(zero_optax.adadelta(0.1), 1)
+    _, _ = aif_extra.update(z_grads, aif_extra.init(z_params), z_params)
+    with pytest.raises(TypeError, match="ApplyIfFiniteState"):
+        aif_tx.update(z_grads, EmptyState())
+
+    cm_tx = zero_optax.conditionally_mask(
+        zero_optax.scale(2.0),
+        lambda step, **kw: asarray(
+            int(step.item()) % 2 == 0 and bool(kw.get("go", True))
+        ),
+        forward_extra_args=True,
+    )
+    cm_init = cm_tx.init(z_params)
+    cm_restored = opt_state_from_state_dict(cm_init, opt_state_to_state_dict(cm_init))
+    assert isinstance(cm_restored, zero_optax.ConditionallyMaskState)
+    cm_st: zero_optax.ConditionallyMaskState = cm_restored
+    u_cm0, cm_st = cm_tx.update(z_grads, cm_st, z_params, go=True)
+    assert_allclose_optax(get_tree_item(u_cm0, "w"), g_w * 2.0)
+    u_cm1, cm_st = cm_tx.update(z_grads, cm_st, z_params, go=True)
+    assert_allclose_optax(get_tree_item(u_cm1, "w"), np.zeros(2, dtype=np.float32))
+    cm_extra = zero_optax.conditionally_mask(
+        zero_optax.adadelta(0.1), lambda _step: True
+    )
+    _, _ = cm_extra.update(z_grads, cm_extra.init(z_params), z_params)
+    with pytest.raises(TypeError, match="ConditionallyMaskState"):
+        cm_tx.update(z_grads, EmptyState())
+
+    ct_tx = zero_optax.maybe_update(
+        zero_optax.scale(3.0), lambda step: int(step.item()) == 0
+    )
+    ct_init = ct_tx.init(z_params)
+    ct_restored = opt_state_from_state_dict(ct_init, opt_state_to_state_dict(ct_init))
+    assert isinstance(ct_restored, zero_optax.ConditionallyTransformState)
+    ct_st: zero_optax.ConditionallyTransformState = ct_restored
+    u_ct0, ct_st = ct_tx.update(z_grads, ct_st, z_params)
+    assert_allclose_optax(get_tree_item(u_ct0, "w"), g_w * 3.0)
+    u_ct1, ct_st = ct_tx.update(z_grads, ct_st, z_params)
+    assert_allclose_optax(get_tree_item(u_ct1, "w"), g_w)
+    ct_extra = zero_optax.conditionally_transform(
+        zero_optax.adadelta(0.1), lambda _step: True
+    )
+    _, _ = ct_extra.update(z_grads, ct_extra.init(z_params), z_params)
+    with pytest.raises(TypeError, match="ConditionallyTransformState"):
+        ct_tx.update(z_grads, EmptyState())
+
+    sk_false, sk_info = zero_optax.skip_large_updates(z_grads, 0, z_params, 100.0)
+    assert bool(sk_false.item()) is False
+    assert "norm_squared" in sk_info
+    sk_true, _ = zero_optax.skip_large_updates(nan_grads, 0, z_params, 100.0)
+    assert bool(sk_true.item()) is True
+
+    # 8. WrappedSchedule, WrappedScheduleState, StatefulSchedule
+    ws = zero_optax.WrappedSchedule(zero_optax.linear_schedule(1.0, 0.0, 4))
+    assert isinstance(ws, zero_optax.StatefulSchedule)
+    ws_init = ws.init()
+    ws_restored = opt_state_from_state_dict(ws_init, opt_state_to_state_dict(ws_init))
+    assert isinstance(ws_restored, zero_optax.WrappedScheduleState)
+    ws_st: zero_optax.WrappedScheduleState = ws_restored
+    assert float(asarray(ws(ws_st)).item()) == pytest.approx(1.0)
+    ws_st2 = ws.update(ws_st)
+    assert float(asarray(ws(ws_st2)).item()) == pytest.approx(0.75)
+    # Scalar fallback branch in WrappedSchedule.update / __call__
+    ws_scalar_st = ws.update(1)
+    assert float(asarray(ws(2)).item()) == pytest.approx(0.5)
+    assert int(ws_scalar_st.count.item()) == 2

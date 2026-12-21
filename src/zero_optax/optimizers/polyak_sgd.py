@@ -23,16 +23,16 @@ from zero_optax.tree_utils._tree_math import tree_l2_norm, tree_scalar_mul
 
 
 def scale_by_polyak(
-    max_learning_rate: float = 1.0,
     f_min: float = 0.0,
+    max_learning_rate: float = 1.0,
     eps: float = 0.0,
     variant: str = "sps",
 ) -> GradientTransformationExtraArgs[EmptyState]:
     """Scale updates by Polyak's step-size `min((f(x) - f_min) / (||g||^2 + eps), max_lr)`.
 
     Args:
-        max_learning_rate: Maximum permissible step size.
         f_min: Lower bound on the objective function `f^*`.
+        max_learning_rate: Maximum permissible step size.
         eps: Non-negative constant added to `||g||^2` in the denominator.
         variant: Either `'sps'` or `'sps+'` (which clamps `f(x) - f_min` below at 0).
 

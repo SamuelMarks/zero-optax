@@ -8,7 +8,13 @@ from zero_optax.optimizers.adafactor import (
     adafactor,
     scale_by_factored_rms,
 )
-from zero_optax.optimizers.adagrad import AdagradState, adagrad, nadagrad
+from zero_optax.optimizers.adagrad import (
+    AdagradState,
+    adadelta,
+    adagrad,
+    adan,
+    nadagrad,
+)
 from zero_optax.optimizers.adam import AdamState, adam, nadam
 from zero_optax.optimizers.adamax import (
     ScaleByAdamaxState,
@@ -44,6 +50,7 @@ from zero_optax.optimizers.radam import radam, scale_by_radam
 from zero_optax.optimizers.rmsprop import RmsPropState, rmsprop
 from zero_optax.optimizers.rprop import (
     ScaleByRpropState,
+    ScaleBySM3State,
     ScaleBySm3State,
     rprop,
     scale_by_rprop,
@@ -52,6 +59,12 @@ from zero_optax.optimizers.rprop import (
 )
 from zero_optax.optimizers.sgd import SgdState, sgd
 from zero_optax.optimizers.yogi import YogiState, yogi
+from zero_optax.transform import (
+    ScaleByAdaDeltaState,
+    ScaleByAdanState,
+    scale_by_adadelta,
+    scale_by_adan,
+)
 
 __all__ = [
     "AdaBeliefState",
@@ -65,21 +78,26 @@ __all__ = [
     "LionState",
     "NovogradState",
     "RmsPropState",
+    "ScaleByAdaDeltaState",
     "ScaleByAdamaxState",
+    "ScaleByAdanState",
     "ScaleByLBFGSState",
     "ScaleByOptimisticGradientState",
     "ScaleByRpropState",
+    "ScaleBySM3State",
     "ScaleBySignState",
     "ScaleBySm3State",
     "SgdState",
     "YogiState",
     "adabelief",
+    "adadelta",
     "adafactor",
     "adagrad",
     "adam",
     "adamax",
     "adamaxw",
     "adamw",
+    "adan",
     "amsgrad",
     "fromage",
     "lamb",
@@ -96,7 +114,9 @@ __all__ = [
     "radam",
     "rmsprop",
     "rprop",
+    "scale_by_adadelta",
     "scale_by_adamax",
+    "scale_by_adan",
     "scale_by_factored_rms",
     "scale_by_lbfgs",
     "scale_by_optimistic_gradient",

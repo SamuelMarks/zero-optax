@@ -57,6 +57,9 @@ class PartitionState(NamedTuple):
     inner_states: dict[str, MaskedState]
 
 
+MultiTransformState = PartitionState
+
+
 def chain(
     *args: GradientTransformation[OptState] | GradientTransformationExtraArgs[OptState],
 ) -> GradientTransformationExtraArgs[tuple[OptState, ...]]:
@@ -556,6 +559,7 @@ GRADIENT_TRANSFORMATION_MONOID: Monoid[ComposableGradientTransformation] = (
 __all__ = [
     "GRADIENT_TRANSFORMATION_MONOID",
     "LabelTree",
+    "MultiTransformState",
     "PartitionState",
     "chain",
     "multi_transform",

@@ -5,6 +5,9 @@ from __future__ import annotations
 from zero_optax.schedules.schedule import (
     InjectHyperparamsState,
     InjectStatefulHyperparamsState,
+    StatefulSchedule,
+    WrappedSchedule,
+    WrappedScheduleState,
     inject_hyperparams,
     inject_stateful_hyperparams,
 )
@@ -12,6 +15,9 @@ from zero_optax.schedules.schedule import (
 __all__ = [
     "InjectHyperparamsState",
     "InjectStatefulHyperparamsState",
+    "StatefulSchedule",
+    "WrappedSchedule",
+    "WrappedScheduleState",
     "inject_hyperparams",
     "inject_stateful_hyperparams",
 ]

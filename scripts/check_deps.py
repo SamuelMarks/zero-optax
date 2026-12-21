@@ -10,6 +10,7 @@ from pathlib import Path
 ALLOWED_SRC_MODULES: frozenset[str] = frozenset(
     {
         "typing_extensions",
+        "ml_switcheroo_types",
         "ml_switcheroo_ir",
         "ml_switcheroo_compiler",
         "zero_jax",
@@ -226,7 +227,7 @@ def main(
         for v in all_violations:
             print(f"  {v}")
         print(
-            "Allowed runtime modules: ml_switcheroo_ir, ml_switcheroo_compiler, zero_jax, zero_chex"
+            "Allowed runtime modules: ml_switcheroo_types, ml_switcheroo_ir, ml_switcheroo_compiler, zero_jax, zero_chex"
         )
         return 1
     return 0

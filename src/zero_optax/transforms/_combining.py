@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from zero_optax.combine import (
     LabelTree,
+    MultiTransformState,
     PartitionState,
     chain,
     multi_transform,
@@ -13,6 +14,7 @@ from zero_optax.combine import (
 
 __all__ = [
     "LabelTree",
+    "MultiTransformState",
     "PartitionState",
     "chain",
     "multi_transform",

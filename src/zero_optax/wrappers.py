@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple, Union
+from typing import NamedTuple, Protocol, Union
 
 from zero_optax._algebra.errors import (
     MissingParamsDomainFault,
@@ -27,8 +27,10 @@ from zero_optax._tree import (
     reduce_sum,
     reshape,
     resolve_mask,
+    safe_increment,
     tree_l2_norm,
     tree_leaves,
+    tree_map,
     tree_zeros_like,
 )
 from zero_optax._types import (
@@ -101,29 +103,29 @@ class LookaheadParams(NamedTuple):
 
 @dataclass(frozen=True)
 class LookaheadState(_OptStateDataclassBase):
-    """State for `lookahead` holding fast optimizer state, slow parameters, and step count.
+    """State for `lookahead` holding fast optimizer state and steps since last slow sync.
 
     Attributes:
         fast_state: State of the wrapped `fast_optimizer`.
-        slow_params: Slow parameter copy synchronized every `sync_period` steps.
         steps_since_sync: Step counter since the last synchronization.
+        slow_params: Optional slow parameter copy when `LookaheadParams` is not used.
     """
 
     fast_state: OptState
-    slow_params: Params
     steps_since_sync: Tensor
-    _fields: tuple[str, ...] = ("fast_state", "slow_params", "steps_since_sync")
+    slow_params: Params = None
+    _fields: tuple[str, ...] = ("fast_state", "steps_since_sync", "slow_params")
 
     def _asdict(self) -> dict[str, PyTree]:
         """Return state fields as an ordered dictionary.
 
         Returns:
-            Dictionary with `'fast_state'`, `'slow_params'`, and `'steps_since_sync'`.
+            Dictionary with `'fast_state'`, `'steps_since_sync'`, and `'slow_params'`.
         """
         return {
             "fast_state": self.fast_state,
-            "slow_params": self.slow_params,
             "steps_since_sync": self.steps_since_sync,
+            "slow_params": self.slow_params,
         }
 
     @classmethod
@@ -131,7 +133,7 @@ class LookaheadState(_OptStateDataclassBase):
         """Construct `LookaheadState` from a sequence of field values.
 
         Args:
-            iterable: Sequence containing `(fast_state, slow_params, steps_since_sync)`.
+            iterable: Sequence containing `(fast_state, steps_since_sync)` (and optional `slow_params`).
 
         Returns:
             Reconstructed `LookaheadState`.
@@ -139,15 +141,32 @@ class LookaheadState(_OptStateDataclassBase):
         items = list(iterable)
         return cls(
             fast_state=items[0],
-            slow_params=items[1],
-            steps_since_sync=_as_count_tensor(items[2]),
+            steps_since_sync=_as_count_tensor(items[1]),
+            slow_params=items[2] if len(items) > 2 else None,
         )
 
 
-ShouldSkipUpdateFunction = Callable[
-    [Updates, Tensor, Union[Params, None]],
-    tuple[Tensor, PyTree],
-]
+class ShouldSkipUpdateFunction(Protocol):
+    """Protocol for predicates deciding whether `MultiSteps` should skip an outer update."""
+
+    def __call__(
+        self,
+        updates: Updates,
+        gradient_step: Tensor,
+        params: Params | None,
+        /,
+    ) -> tuple[Tensor, PyTree]:
+        """Evaluate whether `updates` at `gradient_step` should be skipped.
+
+        Args:
+            updates: Accumulated gradient updates PyTree.
+            gradient_step: Current outer gradient step Tensor.
+            params: Optional current model parameters PyTree.
+
+        Returns:
+            Tuple `(should_skip_bool_tensor, skip_state_pytree)`.
+        """
+        ...
 
 
 @dataclass(frozen=True)
@@ -641,8 +660,8 @@ def lookahead(
         slow_p = params.slow if isinstance(params, LookaheadParams) else params
         return LookaheadState(
             fast_state=fast_optimizer.init(fast_p),
-            slow_params=slow_p,
             steps_since_sync=asarray(0, dtype="int32"),
+            slow_params=slow_p,
         )
 
     def update_fn(
@@ -681,7 +700,9 @@ def lookahead(
             )
         fast_p = params.fast if isinstance(params, LookaheadParams) else params
         slow_p = (
-            params.slow if isinstance(params, LookaheadParams) else state.slow_params
+            params.slow
+            if isinstance(params, LookaheadParams)
+            else (state.slow_params if state.slow_params is not None else fast_p)
         )
         fast_updates, next_fast_state = fast_optimizer.update(
             updates, state.fast_state, fast_p
@@ -713,8 +734,8 @@ def lookahead(
             out_updates,
             LookaheadState(
                 fast_state=next_fast_state,
-                slow_params=new_slow_params,
                 steps_since_sync=asarray(final_steps, dtype="int32"),
+                slow_params=new_slow_params,
             ),
         )
 
@@ -990,19 +1011,608 @@ class MultiSteps:
         return GradientTransformationExtraArgs(self.init, self.update)
 
 
+def skip_large_updates(
+    updates: Updates,
+    gradient_step: Tensor | int,
+    params: Params | None,
+    max_squared_norm: float | Tensor,
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Skip updates when the global squared L2 norm of `updates` is `>= max_squared_norm` or `NaN`.
+
+    Args:
+        updates: Gradient updates PyTree.
+        gradient_step: Current outer gradient step count (unused).
+        params: Optional model parameters PyTree (unused).
+        max_squared_norm: Maximum permissible squared global L2 norm.
+
+    Returns:
+        Tuple `(should_skip, {"should_skip": should_skip, "norm_squared": norm_sq})`.
+    """
+    del gradient_step, params
+    norm_sq = tree_l2_norm(updates, squared=True)
+    nan_cnt = int(reduce_sum(norm_sq != norm_sq).item())
+    max_val = float(asarray(max_squared_norm).item())
+    should_skip_bool = nan_cnt > 0 or not (float(norm_sq.item()) < max_val)
+    should_skip = asarray(should_skip_bool, dtype="bool")
+    return should_skip, {"should_skip": should_skip, "norm_squared": norm_sq}
+
+
+@dataclass(frozen=True)
+class ApplyEvery(_OptStateDataclassBase):
+    """State for `apply_every` gradient accumulation.
+
+    Attributes:
+        count: Modulo-`k` step counter Tensor.
+        grad_acc: Accumulated gradients PyTree.
+    """
+
+    count: Tensor
+    grad_acc: Updates
+    _fields: tuple[str, ...] = ("count", "grad_acc")
+
+    def _asdict(self) -> dict[str, PyTree]:
+        """Return state fields as an ordered dictionary.
+
+        Returns:
+            Dictionary with `'count'` and `'grad_acc'`.
+        """
+        return {"count": self.count, "grad_acc": self.grad_acc}
+
+    @classmethod
+    def _make(cls, iterable: Sequence[PyTree]) -> ApplyEvery:
+        """Construct `ApplyEvery` from a sequence of field values.
+
+        Args:
+            iterable: Sequence containing `(count, grad_acc)`.
+
+        Returns:
+            Reconstructed `ApplyEvery`.
+        """
+        items = list(iterable)
+        return cls(count=_as_count_tensor(items[0]), grad_acc=items[1])
+
+
+def apply_every(k: int = 1) -> GradientTransformation[ApplyEvery]:
+    """Accumulate gradients and emit non-zero accumulated updates every `k` steps.
+
+    Args:
+        k: Positive integer emission period (`>= 1`).
+
+    Returns:
+        A `GradientTransformation` emitting accumulated updates every `k` steps.
+    """
+    k_step = max(int(k), 1)
+
+    def init_fn(params: Params) -> ApplyEvery:
+        """Initialize `ApplyEvery` state with `count = 0` and zero accumulator.
+
+        Args:
+            params: Model parameters PyTree.
+
+        Returns:
+            Initialized `ApplyEvery`.
+        """
+        return ApplyEvery(
+            count=asarray(0, dtype="int32"),
+            grad_acc=tree_zeros_like(params),
+        )
+
+    def update_fn(
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[Updates, ApplyEvery]:
+        """Accumulate `updates` into `state.grad_acc` and emit every `k` steps.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current `ApplyEvery` state.
+            params: Optional model parameters PyTree.
+
+        Returns:
+            Tuple of `(emitted_or_zero_updates, new_apply_every_state)`.
+
+        Raises:
+            TypeError: If `state` is not an `ApplyEvery` instance.
+        """
+        del params
+        if not isinstance(state, ApplyEvery):
+            raise TypeError(f"Expected ApplyEvery in apply_every, got {type(state)!r}.")
+        c_mod = int(state.count.item()) % k_step
+        acc_mult = 1.0 if c_mod != 0 else 0.0
+        emit_mult = 1.0 if c_mod == (k_step - 1) else 0.0
+
+        def _acc_leaf(g: TensorLeaf, ga: TensorLeaf) -> TensorLeaf:
+            """Compute `acc_mult * ga + g`.
+
+            Args:
+                g: Current gradient leaf.
+                ga: Previous accumulated gradient leaf.
+
+            Returns:
+                Updated accumulated gradient leaf.
+            """
+            if g is None or ga is None:
+                return g
+            return acc_mult * asarray(ga) + asarray(g)
+
+        def _emit_leaf(ga: TensorLeaf) -> TensorLeaf:
+            """Multiply accumulated leaf `ga` by `emit_mult`.
+
+            Args:
+                ga: Accumulated gradient leaf.
+
+            Returns:
+                Emitted update leaf.
+            """
+            return None if ga is None else emit_mult * asarray(ga)
+
+        new_grad_acc = tree_map(_acc_leaf, updates, state.grad_acc)
+        emitted = tree_map(_emit_leaf, new_grad_acc)
+        next_c = int(safe_increment(state.count).item()) % k_step
+        return emitted, ApplyEvery(
+            count=asarray(next_c, dtype="int32"),
+            grad_acc=new_grad_acc,
+        )
+
+    return GradientTransformation(init_fn, update_fn)
+
+
+@dataclass(frozen=True)
+class ApplyIfFiniteState(_OptStateDataclassBase):
+    """State for `apply_if_finite` tracking consecutive and total non-finite updates.
+
+    Attributes:
+        notfinite_count: Consecutive non-finite step counter Tensor.
+        last_finite: Boolean scalar Tensor indicating whether the last update was finite.
+        total_notfinite: Cumulative count Tensor of non-finite steps encountered.
+        inner_state: Wrapped inner transformation state.
+    """
+
+    notfinite_count: Tensor
+    last_finite: Tensor
+    total_notfinite: Tensor
+    inner_state: OptState
+    _fields: tuple[str, ...] = (
+        "notfinite_count",
+        "last_finite",
+        "total_notfinite",
+        "inner_state",
+    )
+
+    def _asdict(self) -> dict[str, PyTree]:
+        """Return state fields as an ordered dictionary.
+
+        Returns:
+            Dictionary of `ApplyIfFiniteState` fields.
+        """
+        return {
+            "notfinite_count": self.notfinite_count,
+            "last_finite": self.last_finite,
+            "total_notfinite": self.total_notfinite,
+            "inner_state": self.inner_state,
+        }
+
+    @classmethod
+    def _make(cls, iterable: Sequence[PyTree]) -> ApplyIfFiniteState:
+        """Construct `ApplyIfFiniteState` from a sequence of field values.
+
+        Args:
+            iterable: Sequence containing `(notfinite_count, last_finite, total_notfinite, inner_state)`.
+
+        Returns:
+            Reconstructed `ApplyIfFiniteState`.
+        """
+        items = list(iterable)
+        return cls(
+            notfinite_count=_as_count_tensor(items[0]),
+            last_finite=asarray(bool(_as_count_tensor(items[1]).item()), dtype="bool"),
+            total_notfinite=_as_count_tensor(items[2]),
+            inner_state=items[3],
+        )
+
+
+def apply_if_finite(
+    inner: GradientTransformation[OptState] | GradientTransformationExtraArgs[OptState],
+    max_consecutive_errors: int,
+) -> GradientTransformationExtraArgs[ApplyIfFiniteState]:
+    """Wrap an optimizer so up to `max_consecutive_errors` consecutive `NaN`/`Inf` updates are ignored.
+
+    Args:
+        inner: Inner transformation to protect from transient non-finite gradients.
+        max_consecutive_errors: Maximum consecutive non-finite steps to reject before accepting.
+
+    Returns:
+        A `GradientTransformationExtraArgs` tracking `ApplyIfFiniteState`.
+    """
+
+    def init_fn(params: Params) -> ApplyIfFiniteState:
+        """Initialize `ApplyIfFiniteState` from `params`.
+
+        Args:
+            params: Model parameters PyTree.
+
+        Returns:
+            Initialized `ApplyIfFiniteState`.
+        """
+        return ApplyIfFiniteState(
+            notfinite_count=asarray(0, dtype="int32"),
+            last_finite=asarray(True, dtype="bool"),
+            total_notfinite=asarray(0, dtype="int32"),
+            inner_state=inner.init(params),
+        )
+
+    def update_fn(
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[Updates, ApplyIfFiniteState]:
+        """Apply `inner.update` when `updates` are finite (or after `max_consecutive_errors`), else emit zeros.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current `ApplyIfFiniteState`.
+            params: Optional model parameters PyTree.
+            **extra_args: Optional extra keyword arguments forwarded to `inner.update`.
+
+        Returns:
+            Tuple of `(filtered_updates, new_apply_if_finite_state)`.
+
+        Raises:
+            TypeError: If `state` is not an `ApplyIfFiniteState`.
+        """
+        if not isinstance(state, ApplyIfFiniteState):
+            raise TypeError(
+                f"Expected ApplyIfFiniteState in apply_if_finite, got {type(state)!r}."
+            )
+        is_finite = pytree_leaves_all(tree_leaves(updates), _is_finite_leaf)
+        next_notfinite = (
+            asarray(0, dtype="int32")
+            if is_finite
+            else safe_increment(state.notfinite_count)
+        )
+        next_total = (
+            state.total_notfinite
+            if is_finite
+            else safe_increment(state.total_notfinite)
+        )
+        if is_finite or int(next_notfinite.item()) > int(max_consecutive_errors):
+            if isinstance(inner, GradientTransformationExtraArgs):
+                out_updates, next_inner = inner.update(
+                    updates, state.inner_state, params, **extra_args
+                )
+            else:
+                out_updates, next_inner = inner.update(
+                    updates, state.inner_state, params
+                )
+        else:
+            out_updates = tree_zeros_like(updates)
+            next_inner = state.inner_state
+        return (
+            out_updates,
+            ApplyIfFiniteState(
+                notfinite_count=next_notfinite,
+                last_finite=asarray(is_finite, dtype="bool"),
+                total_notfinite=next_total,
+                inner_state=next_inner,
+            ),
+        )
+
+    return GradientTransformationExtraArgs(init_fn, update_fn)
+
+
+class ConditionFnProtocol(Protocol):
+    """Protocol for step predicates used by `conditionally_mask` and `conditionally_transform`."""
+
+    def __call__(
+        self,
+        step: Tensor,
+        **extra_args: ExtraArgValue,
+    ) -> bool | Tensor:
+        """Evaluate whether the inner transformation should run at `step`.
+
+        Args:
+            step: Zero-based `int32` step counter `Tensor`.
+            **extra_args: Optional extra arguments when `forward_extra_args=True`.
+
+        Returns:
+            Boolean or boolean scalar `Tensor`.
+        """
+        ...
+
+
+ConditionFn = Union[ConditionFnProtocol, Callable[[Tensor], Union[bool, Tensor]]]
+
+
+@dataclass(frozen=True)
+class ConditionallyMaskState(_OptStateDataclassBase):
+    """State for `conditionally_mask` holding `(step, inner_state)`.
+
+    Attributes:
+        step: Step counter Tensor.
+        inner_state: Wrapped inner transformation state.
+    """
+
+    step: Tensor
+    inner_state: OptState
+    _fields: tuple[str, ...] = ("step", "inner_state")
+
+    def _asdict(self) -> dict[str, PyTree]:
+        """Return state fields as an ordered dictionary.
+
+        Returns:
+            Dictionary with `'step'` and `'inner_state'`.
+        """
+        return {"step": self.step, "inner_state": self.inner_state}
+
+    @classmethod
+    def _make(cls, iterable: Sequence[PyTree]) -> ConditionallyMaskState:
+        """Construct `ConditionallyMaskState` from a sequence of field values.
+
+        Args:
+            iterable: Sequence containing `(step, inner_state)`.
+
+        Returns:
+            Reconstructed `ConditionallyMaskState`.
+        """
+        items = list(iterable)
+        return cls(step=_as_count_tensor(items[0]), inner_state=items[1])
+
+
+@dataclass(frozen=True)
+class ConditionallyTransformState(_OptStateDataclassBase):
+    """State for `conditionally_transform` (and `maybe_update`) holding `(inner_state, step)`.
+
+    Attributes:
+        inner_state: Wrapped inner transformation state.
+        step: Step counter Tensor.
+    """
+
+    inner_state: OptState
+    step: Tensor
+    _fields: tuple[str, ...] = ("inner_state", "step")
+
+    def _asdict(self) -> dict[str, PyTree]:
+        """Return state fields as an ordered dictionary.
+
+        Returns:
+            Dictionary with `'inner_state'` and `'step'`.
+        """
+        return {"inner_state": self.inner_state, "step": self.step}
+
+    @classmethod
+    def _make(cls, iterable: Sequence[PyTree]) -> ConditionallyTransformState:
+        """Construct `ConditionallyTransformState` from a sequence of field values.
+
+        Args:
+            iterable: Sequence containing `(inner_state, step)`.
+
+        Returns:
+            Reconstructed `ConditionallyTransformState`.
+        """
+        items = list(iterable)
+        return cls(inner_state=items[0], step=_as_count_tensor(items[1]))
+
+
+MaybeUpdateState = ConditionallyTransformState
+
+
+def _eval_condition_fn(
+    should_transform_fn: ConditionFn,
+    step: Tensor,
+    forward_extra_args: bool,
+    extra_args: Mapping[str, ExtraArgValue],
+) -> bool:
+    """Evaluate `should_transform_fn` with or without `extra_args` and coerce to `bool`.
+
+    Args:
+        should_transform_fn: Predicate callable.
+        step: Current `int32` step counter Tensor.
+        forward_extra_args: Whether to forward `**extra_args` to `should_transform_fn`.
+        extra_args: Extra keyword arguments passed to `update`.
+
+    Returns:
+        Boolean decision.
+    """
+    flag = (
+        should_transform_fn(step, **extra_args)
+        if forward_extra_args
+        else should_transform_fn(step)
+    )
+    return bool(asarray(flag).item()) if isinstance(flag, Tensor) else bool(flag)
+
+
+def conditionally_mask(
+    inner: GradientTransformation[OptState] | GradientTransformationExtraArgs[OptState],
+    should_transform_fn: ConditionFn,
+    forward_extra_args: bool = False,
+) -> GradientTransformationExtraArgs[ConditionallyMaskState]:
+    """Conditionally apply `inner`, emitting zeros and preserving `inner_state` when predicate is False.
+
+    Args:
+        inner: Wrapped inner transformation.
+        should_transform_fn: Step predicate `(step, **extra_args) -> bool | Tensor`.
+        forward_extra_args: Whether to forward `**extra_args` to `should_transform_fn`.
+
+    Returns:
+        A `GradientTransformationExtraArgs` tracking `ConditionallyMaskState`.
+    """
+
+    def init_fn(params: Params) -> ConditionallyMaskState:
+        """Initialize `ConditionallyMaskState` with `step = 0` and `inner.init(params)`.
+
+        Args:
+            params: Model parameters PyTree.
+
+        Returns:
+            Initialized `ConditionallyMaskState`.
+        """
+        return ConditionallyMaskState(
+            step=asarray(0, dtype="int32"),
+            inner_state=inner.init(params),
+        )
+
+    def update_fn(
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[Updates, ConditionallyMaskState]:
+        """Run `inner.update` when `should_transform_fn` holds, otherwise zero updates.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current `ConditionallyMaskState`.
+            params: Optional model parameters PyTree.
+            **extra_args: Optional extra keyword arguments.
+
+        Returns:
+            Tuple of `(masked_or_transformed_updates, new_state)`.
+
+        Raises:
+            TypeError: If `state` is not a `ConditionallyMaskState`.
+        """
+        if not isinstance(state, ConditionallyMaskState):
+            raise TypeError(
+                f"Expected ConditionallyMaskState in conditionally_mask, got {type(state)!r}."
+            )
+        if _eval_condition_fn(
+            should_transform_fn, state.step, forward_extra_args, extra_args
+        ):
+            if isinstance(inner, GradientTransformationExtraArgs):
+                out_u, next_inner = inner.update(
+                    updates, state.inner_state, params, **extra_args
+                )
+            else:
+                out_u, next_inner = inner.update(updates, state.inner_state, params)
+        else:
+            out_u = tree_zeros_like(updates)
+            next_inner = state.inner_state
+        return out_u, ConditionallyMaskState(
+            step=safe_increment(state.step),
+            inner_state=next_inner,
+        )
+
+    return GradientTransformationExtraArgs(init_fn, update_fn)
+
+
+def conditionally_transform(
+    inner: GradientTransformation[OptState] | GradientTransformationExtraArgs[OptState],
+    should_transform_fn: ConditionFn,
+    forward_extra_args: bool = False,
+) -> GradientTransformationExtraArgs[ConditionallyTransformState]:
+    """Conditionally apply `inner`, passing `updates` and `inner_state` through unchanged when False.
+
+    Args:
+        inner: Wrapped inner transformation.
+        should_transform_fn: Step predicate `(step, **extra_args) -> bool | Tensor`.
+        forward_extra_args: Whether to forward `**extra_args` to `should_transform_fn`.
+
+    Returns:
+        A `GradientTransformationExtraArgs` tracking `ConditionallyTransformState`.
+    """
+
+    def init_fn(params: Params) -> ConditionallyTransformState:
+        """Initialize `ConditionallyTransformState` with `inner.init(params)` and `step = 0`.
+
+        Args:
+            params: Model parameters PyTree.
+
+        Returns:
+            Initialized `ConditionallyTransformState`.
+        """
+        return ConditionallyTransformState(
+            inner_state=inner.init(params),
+            step=asarray(0, dtype="int32"),
+        )
+
+    def update_fn(
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+        **extra_args: ExtraArgValue,
+    ) -> tuple[Updates, ConditionallyTransformState]:
+        """Run `inner.update` when `should_transform_fn` holds, otherwise pass `updates` unchanged.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current `ConditionallyTransformState`.
+            params: Optional model parameters PyTree.
+            **extra_args: Optional extra keyword arguments.
+
+        Returns:
+            Tuple of `(updates_or_transformed, new_state)`.
+
+        Raises:
+            TypeError: If `state` is not a `ConditionallyTransformState`.
+        """
+        if not isinstance(state, ConditionallyTransformState):
+            raise TypeError(
+                f"Expected ConditionallyTransformState in conditionally_transform, got {type(state)!r}."
+            )
+        if _eval_condition_fn(
+            should_transform_fn, state.step, forward_extra_args, extra_args
+        ):
+            if isinstance(inner, GradientTransformationExtraArgs):
+                out_u, next_inner = inner.update(
+                    updates, state.inner_state, params, **extra_args
+                )
+            else:
+                out_u, next_inner = inner.update(updates, state.inner_state, params)
+        else:
+            out_u = updates
+            next_inner = state.inner_state
+        return out_u, ConditionallyTransformState(
+            inner_state=next_inner,
+            step=safe_increment(state.step),
+        )
+
+    return GradientTransformationExtraArgs(init_fn, update_fn)
+
+
+def maybe_update(
+    inner: GradientTransformation[OptState] | GradientTransformationExtraArgs[OptState],
+    should_update_fn: ConditionFn,
+) -> GradientTransformationExtraArgs[ConditionallyTransformState]:
+    """Alias for `conditionally_transform(inner, should_update_fn)`.
+
+    Args:
+        inner: Wrapped inner transformation.
+        should_update_fn: Step predicate `(step) -> bool | Tensor`.
+
+    Returns:
+        A `GradientTransformationExtraArgs` conditionally updating `inner`.
+    """
+    return conditionally_transform(inner, should_update_fn)
+
+
 __all__ = [
+    "ApplyEvery",
+    "ApplyIfFiniteState",
+    "ConditionFn",
+    "ConditionFnProtocol",
+    "ConditionallyMaskState",
+    "ConditionallyTransformState",
     "Lookahead",
     "LookaheadParams",
     "LookaheadState",
     "MaskedNode",
     "MaskedState",
+    "MaybeUpdateState",
     "MultiSteps",
     "MultiStepsState",
     "ShouldSkipUpdateFunction",
+    "apply_every",
+    "apply_if_finite",
+    "conditionally_mask",
+    "conditionally_transform",
     "flatten",
     "freeze",
     "lookahead",
     "masked",
+    "maybe_update",
     "skip_large_deltas",
+    "skip_large_updates",
     "skip_not_finite",
 ]

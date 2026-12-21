@@ -9,15 +9,19 @@ from zero_optax._algebra.errors import (
     raise_optax_domain_error,
 )
 from zero_optax._tree import asarray
-from zero_optax._types import Params, ScalarOrSchedule, Updates
+from zero_optax._types import MaskOrFn, Params, ScalarOrSchedule, Updates
 from zero_optax.base import (
     GradientTransformation,
+    GradientTransformationExtraArgs,
     OptState,
     ScaleByScheduleState,
 )
 from zero_optax.combine import chain
 from zero_optax.transform import (
     ScaleByRssState,
+    add_decayed_weights,
+    scale_by_adadelta,
+    scale_by_adan,
     scale_by_learning_rate,
     scale_by_rss,
     trace,
@@ -128,8 +132,70 @@ def nadagrad(
     )
 
 
+def adadelta(
+    learning_rate: ScalarOrSchedule | None = None,
+    rho: float = 0.9,
+    eps: float = 1e-6,
+    weight_decay: ScalarOrSchedule = 0.0,
+    weight_decay_mask: MaskOrFn = None,
+) -> GradientTransformationExtraArgs[tuple[OptState, ...]]:
+    """Create the Adadelta optimizer.
+
+    Args:
+        learning_rate: Optional global scaling factor or schedule callable.
+        rho: Decay rate for running averages of squared gradients and updates.
+        eps: Small positive constant added to denominator square roots for stability.
+        weight_decay: Weight decay coefficient or schedule.
+        weight_decay_mask: Optional boolean mask PyTree or mask callable for weight decay.
+
+    Returns:
+        A `GradientTransformationExtraArgs` implementing Adadelta.
+    """
+    tx = chain(
+        add_decayed_weights(weight_decay, mask=weight_decay_mask),
+        scale_by_adadelta(rho=rho, eps=eps),
+        scale_by_learning_rate(learning_rate),
+    )
+    return GradientTransformationExtraArgs(tx.init, tx.update)
+
+
+def adan(
+    learning_rate: ScalarOrSchedule,
+    b1: float = 0.98,
+    b2: float = 0.92,
+    b3: float = 0.99,
+    eps: float = 1e-8,
+    eps_root: float = 1e-8,
+    weight_decay: ScalarOrSchedule = 0.0,
+    mask: MaskOrFn = None,
+) -> GradientTransformationExtraArgs[tuple[OptState, ...]]:
+    """Create the Adan (Adaptive Nesterov Momentum) optimizer.
+
+    Args:
+        learning_rate: Global scaling factor or schedule callable.
+        b1: Exponential decay rate for first-order gradient moments.
+        b2: Exponential decay rate for gradient-difference moments.
+        b3: Exponential decay rate for Nesterov second-order squared moments.
+        eps: Numerical stability constant added outside the denominator square root.
+        eps_root: Numerical stability constant added inside the denominator square root.
+        weight_decay: Weight decay regularization strength or schedule.
+        mask: Optional boolean mask PyTree or mask callable for weight decay.
+
+    Returns:
+        A `GradientTransformationExtraArgs` implementing Adan.
+    """
+    tx = chain(
+        scale_by_adan(b1=b1, b2=b2, b3=b3, eps=eps, eps_root=eps_root),
+        add_decayed_weights(weight_decay, mask=mask),
+        scale_by_learning_rate(learning_rate),
+    )
+    return GradientTransformationExtraArgs(tx.init, tx.update)
+
+
 __all__ = [
     "AdagradState",
+    "adadelta",
     "adagrad",
+    "adan",
     "nadagrad",
 ]

@@ -9,11 +9,28 @@ from typing import NamedTuple, Protocol, TypeAlias, TypeGuard, Union, runtime_ch
 
 from ml_switcheroo_compiler.core.dtype import DType
 from ml_switcheroo_compiler.core.tensor import Tensor
-from ml_switcheroo_ir import DType as IrDType
-from ml_switcheroo_ir import SymNode
+from ml_switcheroo_types import (
+    SCALAR_TANGENT_EQ,
+    SCALAR_TANGENT_MONOID,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
+    PyTreeNodeTypeclass,
+    ScalarTangentElem,
+    SpatialLayout,
+    StateParadigm,
+    SymNode,
+    TangentKind,
+    TreeDef,
+)
+from ml_switcheroo_types import DType as Tier0DType
+from ml_switcheroo_types import DTypeLikeProtocol as Tier0DTypeLikeProtocol
+from ml_switcheroo_types import parse_dtype_result as parse_tier0_dtype_result
 from typing_extensions import TypeIs
 from zero_jax._types import ArrayLikeSpec as JaxArrayLikeSpec
 from zero_jax.numpy import ndarray as JaxArray
+
+IrDType = Tier0DType
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,7 +167,7 @@ class SerializedTensorLeaf:
 
 @runtime_checkable
 class DTypeLikeProtocol(Protocol):
-    """Protocol for objects exposing a canonical data type name."""
+    """Protocol for objects exposing a canonical data type `.name` string."""
 
     @property
     def name(self) -> str:
@@ -181,6 +198,7 @@ class ShapeDtypeProtocol(Protocol):
     ) -> Union[
         DType,
         IrDType,
+        Tier0DTypeLikeProtocol,
         DTypeLikeProtocol,
         str,
         type[Union[int, float, complex, bool]],
@@ -772,6 +790,7 @@ ArrayLike: TypeAlias = Union[
 DTypeLike: TypeAlias = Union[
     DType,
     IrDType,
+    Tier0DTypeLikeProtocol,
     DTypeLikeProtocol,
     str,
     type[int],
@@ -839,6 +858,11 @@ ReduceFn: TypeAlias = Callable[[Tensor], Tensor]
 
 
 __all__ = [
+    "SCALAR_TANGENT_EQ",
+    "SCALAR_TANGENT_MONOID",
+    "TREE_DEF_EQ",
+    "TREE_DEF_HASH",
+    "TREE_DEF_PRETTY",
     "Array",
     "ArrayLike",
     "ArrayLikeProtocol",
@@ -857,6 +881,7 @@ __all__ = [
     "FilterTarget",
     "FlattenedIndexKeyEntry",
     "FutureResultProtocol",
+    "IrDType",
     "JaxArray",
     "MappableDataclassProtocol",
     "MaskOrFn",
@@ -870,21 +895,30 @@ __all__ = [
     "OptStateProtocol",
     "Params",
     "PyTree",
+    "PyTreeNodeTypeclass",
     "ReduceFn",
     "RngStreamProtocol",
     "Scalar",
     "ScalarOrSchedule",
+    "ScalarTangentElem",
     "Schedule",
     "SequenceKeyEntry",
     "SerializedTensorLeaf",
     "ShapeDtypeProtocol",
+    "SpatialLayout",
     "StateDictTree",
+    "StateParadigm",
+    "TangentKind",
     "Tensor",
     "TensorLeaf",
+    "Tier0DType",
+    "Tier0DTypeLikeProtocol",
     "ToListArrayProtocol",
+    "TreeDef",
     "Updates",
     "VariableLeafProtocol",
     "is_filter_spec_object",
     "is_mask_fn",
+    "parse_tier0_dtype_result",
     "to_filter_predicate",
 ]

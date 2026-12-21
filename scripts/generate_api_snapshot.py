@@ -1,24 +1,22 @@
-"""Generate the `tests/optax_api_snapshot.json` file from reference `optax` or `zero_optax`."""
+"""Synthesize an in-memory API signature dictionary from reference `optax` or `zero_optax` without persisting `.json` files."""
 
 from __future__ import annotations
 
 import importlib
 import inspect
-import json
-from pathlib import Path
 from types import ModuleType
 
 import zero_optax
 
 
 def resolve_snapshot_source_module(module_name: str = "optax") -> ModuleType:
-    """Resolve the source module for API snapshot extraction (`optax` if installed, else `zero_optax`).
+    """Resolve the source module for in-memory API extraction (`optax` if installed, else `zero_optax`).
 
     Args:
         module_name: Target package name to import (defaults to `'optax'`).
 
     Returns:
-        Imported `ModuleType` used to build the API snapshot.
+        Imported `ModuleType` used to build the in-memory API dictionary.
     """
     try:
         return importlib.import_module(module_name)
@@ -76,21 +74,16 @@ def get_public_api(
 
 
 def generate_snapshot(
-    output_path: Path | None = None,
     source_module: ModuleType | None = None,
 ) -> dict[str, dict[str, list[dict[str, str | int | float | bool | None]]]]:
-    """Build the API snapshot dictionary for `root`, `losses`, `schedules`, `optimizers`, and `combine`.
+    """Build the in-memory API dictionary for `root`, `losses`, `schedules`, `optimizers`, and `combine`.
 
     Args:
-        output_path: Optional path to write JSON snapshot (defaults to `tests/optax_api_snapshot.json`).
         source_module: Optional module override (defaults to `resolve_snapshot_source_module()`).
 
     Returns:
-        Complete snapshot dictionary.
+        Complete in-memory API dictionary (`0` `.json` files written).
     """
-    target_path = (
-        Path("tests/optax_api_snapshot.json") if output_path is None else output_path
-    )
     root_mod = (
         resolve_snapshot_source_module() if source_module is None else source_module
     )
@@ -102,10 +95,6 @@ def generate_snapshot(
         sub_mod = root_vars.get(sub)
         if isinstance(sub_mod, ModuleType):
             api[sub] = get_public_api(sub_mod)
-
-    target_path.write_text(
-        json.dumps(api, indent=2, sort_keys=True) + chr(10), encoding="utf-8"
-    )
     return api
 
 

@@ -19,6 +19,7 @@ from zero_optax._tree import (
     _replace_variable_leaf,
     asarray,
     concrete_shape,
+    tree_map,
     tree_zeros_like,
 )
 from zero_optax._types import (
@@ -39,6 +40,7 @@ from zero_optax._types import (
     SerializedTensorLeaf,
     StateDictTree,
     Tensor,
+    TensorLeaf,
     ToListArrayProtocol,
     Updates,
     VariableLeafProtocol,
@@ -838,6 +840,47 @@ def stateless(
     return GradientTransformation(init_fn, update_fn)
 
 
+def stateless_with_tree_map(
+    f: Callable[[TensorLeaf, TensorLeaf], TensorLeaf],
+) -> GradientTransformation[EmptyState]:
+    """Create a stateless `GradientTransformation` mapping a leaf function `f(update_leaf, param_leaf)` over trees.
+
+    Args:
+        f: Leaf-level function taking `(update_leaf, param_leaf_or_none)` and returning a transformed leaf.
+
+    Returns:
+        A stateless `GradientTransformation` applying `f` across all PyTree leaves.
+    """
+
+    def _wrapped(updates: Updates, params: Params | None) -> Updates:
+        """Map `f` across `(updates, params)` or `(updates, None)` leaves.
+
+        Args:
+            updates: Gradient updates PyTree.
+            params: Optional model parameters PyTree.
+
+        Returns:
+            Transformed updates PyTree.
+        """
+        if params is not None:
+            return tree_map(f, updates, params)
+
+        def _unary(u: TensorLeaf) -> TensorLeaf:
+            """Apply `f(u, None)` when `u` is non-None.
+
+            Args:
+                u: Update leaf.
+
+            Returns:
+                Transformed update leaf.
+            """
+            return None if u is None else f(u, None)
+
+        return tree_map(_unary, updates)
+
+    return stateless(_wrapped)
+
+
 def _tensor_to_nested_list(t: Tensor) -> NestedScalarList:
     """Convert a `Tensor` into a nested Python list or scalar matching `t.shape`.
 
@@ -1087,4 +1130,5 @@ __all__ = [
     "register_opt_state_pytree",
     "set_to_zero",
     "stateless",
+    "stateless_with_tree_map",
 ]

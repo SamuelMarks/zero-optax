@@ -21,6 +21,9 @@ from zero_optax.schedules.cycle import (
 from zero_optax.schedules.inject import (
     InjectHyperparamsState,
     InjectStatefulHyperparamsState,
+    StatefulSchedule,
+    WrappedSchedule,
+    WrappedScheduleState,
     inject_hyperparams,
     inject_stateful_hyperparams,
 )
@@ -39,6 +42,9 @@ __all__ = [
     "GrainDatasetOrSampler",
     "InjectHyperparamsState",
     "InjectStatefulHyperparamsState",
+    "StatefulSchedule",
+    "WrappedSchedule",
+    "WrappedScheduleState",
     "_schedule",
     "constant_schedule",
     "cosine_decay_schedule",

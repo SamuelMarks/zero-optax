@@ -1,4 +1,4 @@
-"""ml-switcheroo-compiler v0.0.5 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-optax."""
+"""ml-switcheroo-compiler v0.0.7 & ml-switcheroo-types v0.0.2 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-optax."""
 
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ from ml_switcheroo_compiler.contracts import (
     FunctionalizedModule,
     PureForwardFn,
     RNGDisciplineWitness,
-    SpatialLayout,
-    StateParadigm,
     TensorTree,
     verify_frontend_dialect_laws,
 )
@@ -32,16 +30,28 @@ from ml_switcheroo_compiler.ops import matmul as _compiler_matmul
 from ml_switcheroo_compiler.ops.random_stateless import (
     stateless_split as _stateless_split,
 )
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
+    SCALAR_TANGENT_EQ,
+    SCALAR_TANGENT_MONOID,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
     Codec,
     CodecError,
     Eq,
     Err,
     NonEmpty,
     Ok,
+    PyTreeNodeTypeclass,
     Result,
+    ScalarTangentElem,
+    SpatialLayout,
+    StateParadigm,
+    TangentKind,
+    TreeDef,
     Validation,
 )
+from ml_switcheroo_types import DType as Tier0DType
 from zero_jax import Device as JaxDevice
 from zero_jax._algebra.dialect import (
     ZERO_JAX_TENSOR_ISO as _RAW_ZERO_JAX_TENSOR_ISO,
@@ -546,6 +556,11 @@ def verify_zero_optax_dialect_contract() -> Validation[
 
 __all__ = [
     "COMPILER_TENSOR_VALUE_EQ",
+    "SCALAR_TANGENT_EQ",
+    "SCALAR_TANGENT_MONOID",
+    "TREE_DEF_EQ",
+    "TREE_DEF_HASH",
+    "TREE_DEF_PRETTY",
     "ZERO_OPTAX_ARRAY_EQ",
     "ZERO_OPTAX_DEVICE_CODEC",
     "ZERO_OPTAX_DEVICE_EQ",
@@ -556,6 +571,13 @@ __all__ = [
     "ZERO_OPTAX_RNG_WITNESS",
     "ZERO_OPTAX_TENSOR_ISO",
     "PureOptaxTransformModule",
+    "PyTreeNodeTypeclass",
+    "ScalarTangentElem",
+    "SpatialLayout",
+    "StateParadigm",
+    "TangentKind",
+    "Tier0DType",
+    "TreeDef",
     "build_default_optax_dialect_samples",
     "functionalize_optax_module",
     "jax_array_to_compiler_tensor",

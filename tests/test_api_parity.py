@@ -1,27 +1,23 @@
-"""API signature parity tests against `optax_api_snapshot.json` and `optax_v0.2.8.json`."""
+"""API signature parity tests against `ml-ecosystem-snapshots` `v0.0.11` (`optax_v0.2.9.json` and `optax_ops.json`)."""
 
 from __future__ import annotations
 
 import importlib.metadata
 import inspect
-import json
 import re
 from pathlib import Path
 from types import FunctionType, ModuleType
 
 import optax
 import pytest
+from ml_ecosystem_snapshots import load_op_schema_catalog
+from ml_switcheroo_types import Ok
 
 import zero_optax
-from scripts.check_compliance import verify_snapshot_v028
+from scripts.check_api_compliance import compute_snapshot_compliance
+from scripts.check_compliance import verify_snapshot_v029
+from scripts.generate_api_snapshot import generate_snapshot
 from zero_optax import combine
-
-SNAPSHOT_PATH = Path(__file__).parent / "optax_api_snapshot.json"
-with SNAPSHOT_PATH.open("r", encoding="utf-8") as _f:
-    FULL_SNAPSHOT: dict[
-        str, dict[str, list[dict[str, str | int | float | bool | None]]]
-    ] = json.load(_f)
-SNAPSHOT = FULL_SNAPSHOT["root"]
 
 
 def get_exported_functions(module: ModuleType) -> dict[str, FunctionType]:
@@ -49,11 +45,11 @@ def _compare_module_against_snapshot(
     module: ModuleType,
     section_snap: dict[str, list[dict[str, str | int | float | bool | None]]],
 ) -> list[str]:
-    """Compare all exported functions in `module` against `section_snap`.
+    """Compare all exported functions in `module` against in-memory `section_snap`.
 
     Args:
         module: Module whose exported functions are inspected.
-        section_snap: Snapshot dictionary mapping function names to parameter lists.
+        section_snap: In-memory snapshot dictionary mapping function names to parameter lists.
 
     Returns:
         List of mismatch descriptions.
@@ -113,14 +109,25 @@ def _compare_module_against_snapshot(
     return mismatches
 
 
-def test_api_parity_v028_snapshot() -> None:
-    """Assert 100% signature parity against `ml-ecosystem-snapshots` `optax_v0.2.8.json`."""
-    errors = verify_snapshot_v028()
-    assert errors == [], "Snapshot v0.2.8 mismatches: " + "; ".join(errors)
+def test_api_parity_v029_snapshot() -> None:
+    """Assert 100% signature parity against `ml-ecosystem-snapshots` `v0.0.11` (`optax_v0.2.9.json` & `optax_ops.json`)."""
+    errors = verify_snapshot_v029()
+    assert errors == [], "Snapshot v0.2.9 mismatches: " + "; ".join(errors)
+
+    catalog_res = load_op_schema_catalog("optax")
+    assert isinstance(catalog_res, Ok)
+    assert len(catalog_res.value) >= 7
+
+    snap_total, snap_impl, snap_pct, snap_missing = compute_snapshot_compliance()
+    assert snap_missing == set()
+    assert snap_total == snap_impl
+    assert snap_pct == 100.0
 
 
-def test_api_parity_local_snapshot() -> None:
-    """Assert parameter names, defaults, submodules, and `*State` classes match `tests/optax_api_snapshot.json`."""
+def test_api_parity_in_memory_snapshot_and_state_classes() -> None:
+    """Assert in-memory API signatures and all exported `*State` / `ApplyEvery` classes define `_fields`, `_asdict`, `_make`."""
+    assert not (Path(__file__).parent / "optax_api_snapshot.json").exists()
+    in_memory_snapshot = generate_snapshot(zero_optax)
     submodules: dict[str, ModuleType] = {
         "root": zero_optax,
         "losses": zero_optax.losses,
@@ -130,16 +137,16 @@ def test_api_parity_local_snapshot() -> None:
     }
     mismatches: list[str] = []
     for section_name, mod in submodules.items():
-        if section_name in FULL_SNAPSHOT:
+        if section_name in in_memory_snapshot:
             mismatches.extend(
-                _compare_module_against_snapshot(mod, FULL_SNAPSHOT[section_name])
+                _compare_module_against_snapshot(mod, in_memory_snapshot[section_name])
             )
 
     root_vars = dict(inspect.getmembers(zero_optax))
     expected_states = {
         name
         for name in zero_optax.__all__
-        if name.endswith("State") and name != "OptState"
+        if (name.endswith("State") and name != "OptState") or name == "ApplyEvery"
     }
     verified_states: set[str] = set()
     for name in sorted(expected_states):
@@ -152,7 +159,7 @@ def test_api_parity_local_snapshot() -> None:
         assert "_make" in cls_members, f"{name} must define _make"
         verified_states.add(name)
     assert verified_states == expected_states
-    assert len(verified_states) == 52
+    assert len(verified_states) == 62
 
     if mismatches:
         pytest.fail("API Parity Mismatches found: " + "; ".join(mismatches))
@@ -198,6 +205,18 @@ def test_version_and_packaging_configuration() -> None:
         .splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
+    expected_types = (
+        "ml-switcheroo-types @ https://github.com/SamuelMarks/ml-switcheroo-types/"
+        "releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl"
+    )
+    expected_ir = (
+        "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/"
+        "releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl"
+    )
+    expected_compiler = (
+        "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/"
+        "releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl"
+    )
     expected_zero_jax = (
         "zero-jax @ https://github.com/SamuelMarks/zero-jax/"
         "releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
@@ -206,6 +225,9 @@ def test_version_and_packaging_configuration() -> None:
         "zero-chex @ https://github.com/SamuelMarks/zero-chex/"
         "releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl"
     )
+    assert expected_types in runtime_reqs
+    assert expected_ir in runtime_reqs
+    assert expected_compiler in runtime_reqs
     assert expected_zero_jax in runtime_reqs
     assert expected_zero_chex in runtime_reqs
     zero_req_names = {
@@ -216,6 +238,9 @@ def test_version_and_packaging_configuration() -> None:
     assert zero_req_names == {"zero-jax", "zero-chex"}
 
     installed_requires = importlib.metadata.requires("zero_optax") or []
+    assert expected_types in installed_requires
+    assert expected_ir in installed_requires
+    assert expected_compiler in installed_requires
     assert expected_zero_jax in installed_requires
     assert expected_zero_chex in installed_requires
 
@@ -229,6 +254,7 @@ def test_version_and_packaging_configuration() -> None:
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "-py3-none-any.whl" in ci_text
     assert "gh release" in ci_text
+    assert expected_types in ci_text
     assert expected_zero_jax in ci_text
     assert expected_zero_chex in ci_text
     assert "repository: SamuelMarks/zero-" not in ci_text

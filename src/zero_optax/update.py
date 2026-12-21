@@ -1,22 +1,32 @@
-"""Parameter update and norm calculation utilities."""
+"""Parameter update, gradient scaling, multivariate normal, and norm utilities."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from typing import TypeVar, overload
 
 import zero_chex
 from zero_chex.types import PyTree as ChexPyTree
+from zero_jax import lax as jax_lax
 from zero_jax.numpy import ndarray as JaxArray
 
 from zero_optax._tree import (
     _coerce_pytree_child,
     asarray,
+    concrete_shape,
+    exp,
+    reduce_sum,
+    safe_increment,
+    safe_int32_increment,
+    safe_norm,
+    safe_root_mean_squares,
     tree_l2_norm,
     tree_map,
     where,
 )
 from zero_optax._types import (
+    ArrayLike,
     CustomMappingPyTreeProtocol,
     MappableDataclassProtocol,
     MaskedNode,
@@ -25,6 +35,12 @@ from zero_optax._types import (
     Tensor,
     TensorLeaf,
     Updates,
+)
+from zero_optax.tree_utils._random import (
+    RngKeyLike,
+    _default_normal_sampler,
+    _extract_seed_int,
+    _split_seed_to_keys,
 )
 
 
@@ -214,9 +230,145 @@ def global_norm(updates: PyTree) -> Tensor:
     return tree_l2_norm(updates, squared=False)
 
 
+def scale_gradient(inputs: PyTree, scale: float | Tensor) -> PyTree:
+    """Identity in the forward pass while multiplying backward VJP gradients by `scale`.
+
+    Args:
+        inputs: Input tensor or PyTree of tensors.
+        scale: Scalar factor multiplying gradients on the backward pass.
+
+    Returns:
+        PyTree equal to `inputs` in the forward pass with backward gradient scaled by `scale`.
+    """
+    scale_t = asarray(scale)
+
+    def _scale_grad_leaf(x: TensorLeaf) -> TensorLeaf:
+        """Apply forward-identity / backward-scaled VJP `s * x + stop_gradient(x - s * x)` to `x`.
+
+        Args:
+            x: Input leaf tensor or scalar.
+
+        Returns:
+            Leaf tensor with scaled backward gradient.
+        """
+        if x is None:
+            return None
+        x_j = (
+            x if isinstance(x, JaxArray) else JaxArray.from_compiler_tensor(asarray(x))
+        )
+        s_j = JaxArray.from_compiler_tensor(scale_t)
+        stopped_j = jax_lax.stop_gradient(x_j)
+        out_j = stopped_j + (x_j - stopped_j) * s_j
+        return out_j if isinstance(x, JaxArray) else asarray(out_j)
+
+    return tree_map(_scale_grad_leaf, inputs)
+
+
+class MultiNormalDiagFromLogScale:
+    """Diagonal multivariate normal distribution parameterized by `(loc, log_scale)`."""
+
+    _mean: Tensor
+    _log_scale: Tensor
+    _scale: Tensor
+    _param_shape: tuple[int, ...]
+
+    def __init__(self, loc: ArrayLike, log_scale: ArrayLike) -> None:
+        """Initialize `MultiNormalDiagFromLogScale`.
+
+        Args:
+            loc: Mean vector or tensor.
+            log_scale: Element-wise log standard deviation tensor.
+        """
+        self._mean = asarray(loc)
+        self._log_scale = asarray(log_scale)
+        self._scale = exp(self._log_scale)
+        bcast = self._mean + self._scale * 0.0
+        self._param_shape = concrete_shape(bcast)
+
+    @property
+    def log_scale(self) -> Tensor:
+        """Return the `log_scale` parameter tensor.
+
+        Returns:
+            Element-wise log standard deviation Tensor.
+        """
+        return self._log_scale
+
+    @property
+    def params(self) -> list[Tensor]:
+        """Return `[loc, log_scale]` parameter tensors.
+
+        Returns:
+            Two-element list `[mean, log_scale]`.
+        """
+        return [self._mean, self._log_scale]
+
+    def sample(
+        self,
+        shape: Sequence[int] = (),
+        key: RngKeyLike = 0,
+    ) -> Tensor:
+        """Draw deterministic normal samples of shape `tuple(shape) + param_shape`.
+
+        Args:
+            shape: Leading sample batch shape.
+            key: PRNG key or integer seed.
+
+        Returns:
+            Sampled `Tensor` of shape `tuple(shape) + param_shape`.
+        """
+        sample_shape = tuple(int(d) for d in shape) + self._param_shape
+        seed_int = _extract_seed_int(key)
+        key_t = _split_seed_to_keys(seed_int, 1)[0]
+        z = _default_normal_sampler(key_t, sample_shape, self._mean.dtype.value)
+        return z * self._scale + self._mean
+
+    def log_prob(self, x: ArrayLike) -> Tensor:
+        """Evaluate the log probability density of `x` summed over parameter axes.
+
+        Args:
+            x: Evaluation point(s) broadcastable with `param_shape`.
+
+        Returns:
+            Log probability Tensor summed across the trailing `len(param_shape)` axes.
+        """
+        x_t = asarray(x)
+        diff = (x_t - self._mean) / self._scale
+        log_2pi = math.log(2.0 * math.pi)
+        elem_lp = -0.5 * (diff * diff + log_2pi) - self._log_scale
+        rank = len(self._param_shape)
+        if rank == 0:
+            return elem_lp
+        axes = tuple(-(i + 1) for i in range(rank))
+        return reduce_sum(elem_lp, axis=axes)
+
+
+def multi_normal(
+    loc: ArrayLike,
+    log_scale: ArrayLike,
+) -> MultiNormalDiagFromLogScale:
+    """Construct a diagonal multivariate normal distribution from `loc` and `log_scale`.
+
+    Args:
+        loc: Mean vector or tensor.
+        log_scale: Element-wise log standard deviation tensor.
+
+    Returns:
+        `MultiNormalDiagFromLogScale` distribution object.
+    """
+    return MultiNormalDiagFromLogScale(loc=loc, log_scale=log_scale)
+
+
 __all__ = [
+    "MultiNormalDiagFromLogScale",
     "apply_updates",
     "global_norm",
     "incremental_update",
+    "multi_normal",
     "periodic_update",
+    "safe_increment",
+    "safe_int32_increment",
+    "safe_norm",
+    "safe_root_mean_squares",
+    "scale_gradient",
 ]

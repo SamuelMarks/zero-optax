@@ -19,6 +19,7 @@ from zero_optax._tree import (
     reduce_mean,
     reduce_sum,
     resolve_mask,
+    safe_increment,
     safe_norm,
     sigmoid,
     sign,
@@ -2616,7 +2617,289 @@ def scale_by_param_block_rms(
     return GradientTransformation(init_fn, update_fn)
 
 
+class ScaleByAdaDeltaState(NamedTuple):
+    """State holding exponentially weighted averages of squared gradients and squared updates for Adadelta.
+
+    Attributes:
+        e_g: Running average of squared gradients PyTree.
+        e_x: Running average of squared parameter updates PyTree.
+    """
+
+    e_g: Updates
+    e_x: Updates
+
+
+def scale_by_adadelta(
+    rho: float = 0.9,
+    eps: float = 1e-6,
+) -> GradientTransformation[ScaleByAdaDeltaState]:
+    """Rescale updates according to the Adadelta algorithm.
+
+    Args:
+        rho: Exponential decay coefficient for running averages of squared gradients and updates.
+        eps: Small positive term added inside square roots for numerical stability.
+
+    Returns:
+        A `GradientTransformation` implementing Adadelta rescaling.
+    """
+
+    def init_fn(params: Params) -> ScaleByAdaDeltaState:
+        """Initialize `ScaleByAdaDeltaState` with zero accumulators.
+
+        Args:
+            params: Model parameters PyTree.
+
+        Returns:
+            Initialized `ScaleByAdaDeltaState`.
+        """
+        return ScaleByAdaDeltaState(
+            e_g=tree_zeros_like(params),
+            e_x=tree_zeros_like(params),
+        )
+
+    def update_fn(
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[Updates, ScaleByAdaDeltaState]:
+        """Update Adadelta squared accumulators and compute rescaled updates.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current `ScaleByAdaDeltaState`.
+            params: Optional model parameters PyTree.
+
+        Returns:
+            Tuple of `(adadelta_updates, new_adadelta_state)`.
+
+        Raises:
+            TypeError: If `state` is not a `ScaleByAdaDeltaState`.
+        """
+        del params
+        if not isinstance(state, ScaleByAdaDeltaState):
+            raise TypeError(
+                f"Expected ScaleByAdaDeltaState in scale_by_adadelta, got {type(state)!r}."
+            )
+
+        def _upd_moment_sq(g: TensorLeaf, prev_m: TensorLeaf) -> TensorLeaf:
+            """Compute `rho * prev_m + (1 - rho) * g^2`.
+
+            Args:
+                g: Current tensor leaf.
+                prev_m: Previous running moment leaf.
+
+            Returns:
+                Updated second-moment leaf.
+            """
+            if g is None or prev_m is None:
+                return prev_m
+            g_t = asarray(g)
+            return rho * asarray(prev_m) + (1.0 - rho) * (g_t * g_t)
+
+        def _compute_step(
+            g: TensorLeaf,
+            cur_eg: TensorLeaf,
+            prev_ex: TensorLeaf,
+        ) -> TensorLeaf:
+            """Compute `(sqrt(prev_ex + eps) / sqrt(cur_eg + eps)) * g`.
+
+            Args:
+                g: Current gradient leaf.
+                cur_eg: Updated squared-gradient average leaf.
+                prev_ex: Previous squared-update average leaf.
+
+            Returns:
+                Rescaled Adadelta update leaf.
+            """
+            if g is None or cur_eg is None or prev_ex is None:
+                return g
+            return (
+                sqrt(asarray(prev_ex) + eps) / sqrt(asarray(cur_eg) + eps)
+            ) * asarray(g)
+
+        new_eg = tree_map(_upd_moment_sq, updates, state.e_g)
+        new_updates = tree_map(_compute_step, updates, new_eg, state.e_x)
+        new_ex = tree_map(_upd_moment_sq, new_updates, state.e_x)
+        return new_updates, ScaleByAdaDeltaState(e_g=new_eg, e_x=new_ex)
+
+    return GradientTransformation(init_fn, update_fn)
+
+
+def scale_by_adan(
+    b1: float = 0.98,
+    b2: float = 0.92,
+    b3: float = 0.99,
+    eps: float = 1e-8,
+    eps_root: float = 0.0,
+) -> GradientTransformation[ScaleByAdanState]:
+    """Rescale updates according to the Adan (Adaptive Nesterov Momentum) algorithm.
+
+    Args:
+        b1: Exponential decay rate for the first-order gradient moment.
+        b2: Exponential decay rate for the gradient-difference moment.
+        b3: Exponential decay rate for the Nesterov squared second-order moment.
+        eps: Numerical stability term added outside the square root in the denominator.
+        eps_root: Numerical stability term added inside the square root in the denominator.
+
+    Returns:
+        A `GradientTransformation` implementing Adan rescaling.
+    """
+
+    def init_fn(params: Params) -> ScaleByAdanState:
+        """Initialize `ScaleByAdanState` with zero moments and `t = 0`.
+
+        Args:
+            params: Model parameters PyTree.
+
+        Returns:
+            Initialized `ScaleByAdanState`.
+        """
+        return ScaleByAdanState(
+            m=tree_zeros_like(params),
+            v=tree_zeros_like(params),
+            n=tree_zeros_like(params),
+            g=tree_zeros_like(params),
+            t=asarray(0, dtype="int32"),
+        )
+
+    def update_fn(
+        updates: Updates,
+        state: OptState,
+        params: Params | None = None,
+    ) -> tuple[Updates, ScaleByAdanState]:
+        """Update Adan moments `(m, v, n, g, t)` and compute bias-corrected Nesterov updates.
+
+        Args:
+            updates: Gradient updates PyTree.
+            state: Current `ScaleByAdanState`.
+            params: Optional model parameters PyTree.
+
+        Returns:
+            Tuple of `(adan_updates, new_adan_state)`.
+
+        Raises:
+            TypeError: If `state` is not a `ScaleByAdanState`.
+        """
+        del params
+        if not isinstance(state, ScaleByAdanState):
+            raise TypeError(
+                f"Expected ScaleByAdanState in scale_by_adan, got {type(state)!r}."
+            )
+        is_first = int(state.t.item()) == 0
+        next_t = safe_increment(state.t)
+        t_float = float(int(next_t.item()))
+        bc1 = 1.0 - (b1**t_float)
+        bc2 = 1.0 - (b2**t_float)
+        bc3 = 1.0 - (b3**t_float)
+
+        def _compute_diff(g_cur: TensorLeaf, g_prev: TensorLeaf) -> TensorLeaf:
+            """Compute `0` at `t == 0` and `g_cur - g_prev` for `t > 0`.
+
+            Args:
+                g_cur: Current gradient leaf.
+                g_prev: Previous gradient leaf.
+
+            Returns:
+                Gradient difference leaf.
+            """
+            if g_cur is None:
+                return None
+            g_t = asarray(g_cur)
+            if is_first or g_prev is None:
+                return full_like(g_t, 0.0)
+            return g_t - asarray(g_prev)
+
+        def _upd_m(g_cur: TensorLeaf, m_prev: TensorLeaf) -> TensorLeaf:
+            """Compute `b1 * m_prev + (1 - b1) * g_cur`.
+
+            Args:
+                g_cur: Current gradient leaf.
+                m_prev: Previous first moment leaf.
+
+            Returns:
+                Updated first moment leaf.
+            """
+            if g_cur is None or m_prev is None:
+                return m_prev
+            return b1 * asarray(m_prev) + (1.0 - b1) * asarray(g_cur)
+
+        def _upd_v(d_cur: TensorLeaf, v_prev: TensorLeaf) -> TensorLeaf:
+            """Compute `b2 * v_prev + (1 - b2) * d_cur`.
+
+            Args:
+                d_cur: Current gradient difference leaf.
+                v_prev: Previous difference moment leaf.
+
+            Returns:
+                Updated difference moment leaf.
+            """
+            if d_cur is None or v_prev is None:
+                return v_prev
+            return b2 * asarray(v_prev) + (1.0 - b2) * asarray(d_cur)
+
+        def _upd_n(
+            g_cur: TensorLeaf,
+            d_cur: TensorLeaf,
+            n_prev: TensorLeaf,
+        ) -> TensorLeaf:
+            """Compute `b3 * n_prev + (1 - b3) * (g_cur + (1 - b2) * d_cur)^2`.
+
+            Args:
+                g_cur: Current gradient leaf.
+                d_cur: Current gradient difference leaf.
+                n_prev: Previous second moment leaf.
+
+            Returns:
+                Updated second moment leaf.
+            """
+            if g_cur is None or d_cur is None or n_prev is None:
+                return n_prev
+            sq = asarray(g_cur) + (1.0 - b2) * asarray(d_cur)
+            return b3 * asarray(n_prev) + (1.0 - b3) * (sq * sq)
+
+        def _compute_u(
+            m_cur: TensorLeaf,
+            v_cur: TensorLeaf,
+            n_cur: TensorLeaf,
+        ) -> TensorLeaf:
+            """Compute bias-corrected Adan update `(m_hat + (1 - b2) * v_hat) / (sqrt(n_hat + eps_root) + eps)`.
+
+            Args:
+                m_cur: Updated first moment leaf.
+                v_cur: Updated difference moment leaf.
+                n_cur: Updated second moment leaf.
+
+            Returns:
+                Rescaled Adan update leaf.
+            """
+            if m_cur is None or v_cur is None or n_cur is None:
+                return m_cur
+            m_hat = asarray(m_cur) / bc1
+            v_hat = asarray(v_cur) / bc2
+            n_hat = asarray(n_cur) / bc3
+            return (m_hat + (1.0 - b2) * v_hat) / (sqrt(n_hat + eps_root) + eps)
+
+        diff_tree = tree_map(_compute_diff, updates, state.g)
+        new_m = tree_map(_upd_m, updates, state.m)
+        new_v = tree_map(_upd_v, diff_tree, state.v)
+        new_n = tree_map(_upd_n, updates, diff_tree, state.n)
+        out_u = tree_map(_compute_u, new_m, new_v, new_n)
+        return (
+            out_u,
+            ScaleByAdanState(
+                m=new_m,
+                v=new_v,
+                n=new_n,
+                g=updates,
+                t=next_t,
+            ),
+        )
+
+    return GradientTransformation(init_fn, update_fn)
+
+
 ScaleByAddNoiseState = AddNoiseState
+NonNegativeParamsState = KeepParamsNonnegativeState
 
 
 __all__ = [
@@ -2624,6 +2907,8 @@ __all__ = [
     "AddNoiseState",
     "EmaState",
     "KeepParamsNonnegativeState",
+    "NonNegativeParamsState",
+    "ScaleByAdaDeltaState",
     "ScaleByAdamState",
     "ScaleByAdanState",
     "ScaleByAddNoiseState",
@@ -2644,7 +2929,9 @@ __all__ = [
     "ema",
     "keep_params_nonnegative",
     "scale",
+    "scale_by_adadelta",
     "scale_by_adam",
+    "scale_by_adan",
     "scale_by_amsgrad",
     "scale_by_belief",
     "scale_by_learning_rate",

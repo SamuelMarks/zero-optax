@@ -508,8 +508,12 @@ def sm3(
     )
 
 
+ScaleBySM3State = ScaleBySm3State
+
+
 __all__ = [
     "ScaleByRpropState",
+    "ScaleBySM3State",
     "ScaleBySm3State",
     "rprop",
     "scale_by_rprop",
