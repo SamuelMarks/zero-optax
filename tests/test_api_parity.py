@@ -186,6 +186,7 @@ def test_version_and_packaging_configuration() -> None:
         in pyproject_text
     )
 
+    seen_req_packages: dict[str, str] = {}
     for req_name in (
         "requirements.txt",
         "requirements-dev.txt",
@@ -197,6 +198,27 @@ def test_version_and_packaging_configuration() -> None:
         req_content = req_path.read_text(encoding="utf-8")
         assert req_content.strip() != ""
         assert "git+https://github.com/SamuelMarks/zero" not in req_content
+        for raw_line in req_content.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("#", "-r ")):
+                continue
+            pkg_key = (
+                re.split(r"[\s@>=<!~;\[]", stripped, maxsplit=1)[0]
+                .strip()
+                .lower()
+                .replace("_", "-")
+            )
+            assert pkg_key not in seen_req_packages, (
+                f"Duplicate dependency '{pkg_key}' in {req_name} and "
+                f"{seen_req_packages[pkg_key]}"
+            )
+            seen_req_packages[pkg_key] = req_name
+
+    req_test_text = (repo_root / "requirements-test.txt").read_text(encoding="utf-8")
+    assert "-r requirements.txt" in req_test_text
+    assert "-r requirements-reference.txt" in req_test_text
+    req_dev_text = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "-r requirements-test.txt" in req_dev_text
 
     runtime_reqs = [
         line.strip()
@@ -219,7 +241,7 @@ def test_version_and_packaging_configuration() -> None:
     )
     expected_zero_jax = (
         "zero-jax @ https://github.com/SamuelMarks/zero-jax/"
-        "releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl"
+        "releases/download/v0.12.2/zero_jax-0.12.2-py3-none-any.whl"
     )
     expected_zero_chex = (
         "zero-chex @ https://github.com/SamuelMarks/zero-chex/"
@@ -243,6 +265,27 @@ def test_version_and_packaging_configuration() -> None:
     assert expected_compiler in installed_requires
     assert expected_zero_jax in installed_requires
     assert expected_zero_chex in installed_requires
+    extra_scoped_requires = [req for req in installed_requires if "extra ==" in req]
+    for extra_req in extra_scoped_requires:
+        assert "ml-switcheroo-types" not in extra_req
+        assert "ml-switcheroo-ir" not in extra_req
+        assert "ml-switcheroo-compiler" not in extra_req
+
+    zero_chex_requires = importlib.metadata.requires("zero_chex") or []
+    assert expected_zero_jax in zero_chex_requires
+
+    setup_dev_text = (repo_root / "setup_dev_env.sh").read_text(encoding="utf-8")
+    assert "requirements.txt" in setup_dev_text
+    assert "requirements-reference.txt" in setup_dev_text
+    assert "requirements-test.txt" in setup_dev_text
+    assert "requirements-dev.txt" in setup_dev_text
+    assert expected_types not in setup_dev_text
+    assert expected_ir not in setup_dev_text
+    assert expected_compiler not in setup_dev_text
+    assert expected_zero_jax not in setup_dev_text
+    assert expected_zero_chex not in setup_dev_text
+    assert "../zero-jax" not in setup_dev_text
+    assert "../zero-chex" not in setup_dev_text
 
     workflows_dir = repo_root / ".github" / "workflows"
     workflow_files = sorted(
@@ -255,6 +298,8 @@ def test_version_and_packaging_configuration() -> None:
     assert "-py3-none-any.whl" in ci_text
     assert "gh release" in ci_text
     assert expected_types in ci_text
+    assert expected_ir in ci_text
+    assert expected_compiler in ci_text
     assert expected_zero_jax in ci_text
     assert expected_zero_chex in ci_text
     assert "repository: SamuelMarks/zero-" not in ci_text

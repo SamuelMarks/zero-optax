@@ -10,9 +10,9 @@
 [![Doc Coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen.svg)](#)
 [![API Compliance](https://img.shields.io/badge/api_compliance-100%25-brightgreen.svg)](#)
 
-A clean implementation of the [optax](https://github.com/google-deepmind/optax) API with **strictly zero heavy external dependencies** (relying solely on the [Python Standard Library](https://docs.python.org/3/library/), `ml-switcheroo-ir` `v0.0.10`, `ml-switcheroo-compiler` `v0.0.5`, `zero-jax` `v0.12.1`, and `zero-chex` `v0.1.92`).
+A clean implementation of the [optax](https://github.com/google-deepmind/optax) API with **strictly zero heavy external dependencies** (relying solely on the [Python Standard Library](https://docs.python.org/3/library/), `ml-switcheroo-types` `v0.0.2`, `ml-switcheroo-ir` `v0.0.12`, `ml-switcheroo-compiler` `v0.0.7`, `zero-jax` `v0.12.2`, and `zero-chex` `v0.1.92`).
 
-Targeting API snapshot version: **0.2.9** (verified via `ml-ecosystem-snapshots` `v0.0.9`).
+Targeting API snapshot version: **0.2.9** (verified via `ml-ecosystem-snapshots` `v0.0.11`).
 
 ## Why this project exists
 
@@ -22,7 +22,7 @@ As part of this hierarchy (Tier 4: Neural Networks & Frontends), `zero-optax` pr
 
 ### Key Objectives
 
-- **API Parity:** To serve as a drop-in semantic replacement for the real `optax`. It exactly replicates the public signatures, defaults, and type behavior, verified automatically via the `ml-ecosystem-snapshots` (`v0.0.9`) checker tool (`ProvenSnapshot[EnvelopeAndHydratedPhase]` + `CANONICAL_OPTAX_OPS`) against the original framework (`optax_v0.2.9.json`).
+- **API Parity:** To serve as a drop-in semantic replacement for the real `optax`. It exactly replicates the public signatures, defaults, and type behavior, verified automatically via the `ml-ecosystem-snapshots` (`v0.0.11`) checker tool (`ProvenSnapshot[EnvelopeAndHydratedPhase]` + `CANONICAL_OPTAX_OPS`) against the original framework (`optax_v0.2.9.json`).
 - **Haskell-Inspired Algebraic Core:** Backed internally by `src/zero_optax/_algebra/` (`ZeroOptaxDomainError` closed sum type + `assert_never` catamorphism, validated `NewType` smart constructors returning `Result`/`Validation[NonEmpty[...], ...]`, `FrontendDialectContract` `CheckedIso`/`Codec` witnesses, `GRADIENT_TRANSFORMATION_MONOID`, and `ProvenGraph[AcyclicSchemaShardingPhase]`) while decoupling downstream `zero-flax`, `zero-orbax`, and `zero-grain` via pure structural `@runtime_checkable` `Protocol`s.
 - **Pure Python & Eager Evaluation:** Operations are implemented on top of `ml-switcheroo-compiler` primitives, making the code lightweight and transparent without relying on `jaxlib` or [XLA](https://openxla.org/) C++ binaries.
 - **Tracing & Compilation:** Fully integrates with `ml-switcheroo-compiler`'s `Tensor` and `TracerTape`, enabling smooth reverse-mode automatic differentiation and generating [WASM](https://webassembly.org/)/WGSL executable browser payloads through the canonical [ONNX](https://onnx.ai/)-based Logical Graph Dialect (`ml-switcheroo-ir`).
